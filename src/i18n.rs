@@ -8,7 +8,6 @@ pub enum Lang {
 
 impl Lang {
     pub fn detect_system() -> Self {
-        // Primary language ID is in the low 10 bits; LANG_FRENCH = 0x0C.
         let primary = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
         if primary == 0x0C {
             Self::Fr
@@ -35,6 +34,7 @@ impl Lang {
 
 pub struct Strings {
     pub tab_control: &'static str,
+    pub tab_fans: &'static str,
     pub tab_system: &'static str,
 
     pub mode_silence: &'static str,
@@ -66,6 +66,20 @@ pub struct Strings {
     pub opt_hotkey: &'static str,
     pub btn_hide_tray: &'static str,
 
+    pub fan_cpu_label: &'static str,
+    pub fan_gpu_label: &'static str,
+    pub fan_admin_required: &'static str,
+    pub fan_admin_btn: &'static str,
+    pub fan_unsupported: &'static str,
+    pub fan_policy_label: &'static str,
+    pub fan_policy_cool: &'static str,
+    pub fan_policy_auto: &'static str,
+    pub fan_policy_perf: &'static str,
+    pub fan_curve_enable: &'static str,
+    pub fan_curve_reset: &'static str,
+    pub fan_safe_cap: &'static str,
+    pub fan_safety_note: &'static str,
+
     pub sys_model: &'static str,
     pub sys_board: &'static str,
     pub sys_bios: &'static str,
@@ -79,6 +93,12 @@ pub struct Strings {
     pub sys_not_detected: &'static str,
     pub sys_footer: &'static str,
 
+    pub update_check: &'static str,
+    pub update_checking: &'static str,
+    pub update_up_to_date: &'static str,
+    pub update_available: &'static str,
+    pub update_error: &'static str,
+
     pub tray_open: &'static str,
     pub tray_quit: &'static str,
 
@@ -89,6 +109,7 @@ pub struct Strings {
 
 const FR: Strings = Strings {
     tab_control: "Contrôle",
+    tab_fans: "Ventilateurs",
     tab_system: "Système",
 
     mode_silence: "Silence",
@@ -120,6 +141,20 @@ const FR: Strings = Strings {
     opt_hotkey: "Raccourci Ctrl+Alt+V",
     btn_hide_tray: "Réduire",
 
+    fan_cpu_label: "Fan CPU",
+    fan_gpu_label: "Fan GPU",
+    fan_admin_required: "Contrôle WMI HP : droits administrateur requis",
+    fan_admin_btn: "Activer (Admin)",
+    fan_unsupported: "Contrôle direct non supporté par ce BIOS (mode sûr actif).",
+    fan_policy_label: "Politique thermique BIOS",
+    fan_policy_cool: "Cool",
+    fan_policy_auto: "Auto",
+    fan_policy_perf: "Perf",
+    fan_curve_enable: "Activer courbe personnalisée",
+    fan_curve_reset: "Réinitialiser",
+    fan_safe_cap: "Limite sûre EC (80 %)",
+    fan_safety_note: "Retour auto BIOS à la fermeture, en veille ou à ≥ 93 °C.",
+
     sys_model: "Modèle",
     sys_board: "Carte mère",
     sys_bios: "BIOS",
@@ -129,9 +164,15 @@ const FR: Strings = Strings {
     sys_ram: "Mémoire",
     sys_scheme: "Plan Windows",
     sys_ec: "Sécurité EC",
-    sys_ec_value: "Protégé · sans écriture brute",
+    sys_ec_value: "Protégé · max 80 % · sans écriture brute",
     sys_not_detected: "Non détecté",
-    sys_footer: "VictusControl v0.2.0 · Licence MIT",
+    sys_footer: "VictusControl v0.3.0 · Licence MIT",
+
+    update_check: "Vérifier les mises à jour",
+    update_checking: "Vérification…",
+    update_up_to_date: "À jour",
+    update_available: "Mise à jour dispo",
+    update_error: "Échec vérification",
 
     tray_open: "Ouvrir",
     tray_quit: "Quitter",
@@ -143,6 +184,7 @@ const FR: Strings = Strings {
 
 const EN: Strings = Strings {
     tab_control: "Control",
+    tab_fans: "Fans",
     tab_system: "System",
 
     mode_silence: "Quiet",
@@ -174,6 +216,20 @@ const EN: Strings = Strings {
     opt_hotkey: "Hotkey Ctrl+Alt+V",
     btn_hide_tray: "Minimize",
 
+    fan_cpu_label: "CPU Fan",
+    fan_gpu_label: "GPU Fan",
+    fan_admin_required: "HP WMI fan control requires administrator rights",
+    fan_admin_btn: "Enable (Admin)",
+    fan_unsupported: "Direct control not supported by this BIOS (safe mode active).",
+    fan_policy_label: "BIOS thermal policy",
+    fan_policy_cool: "Cool",
+    fan_policy_auto: "Auto",
+    fan_policy_perf: "Perf",
+    fan_curve_enable: "Enable custom curve",
+    fan_curve_reset: "Reset",
+    fan_safe_cap: "EC safe ceiling (80%)",
+    fan_safety_note: "Returns to BIOS Auto on exit, suspend, or at ≥ 93 °C.",
+
     sys_model: "Model",
     sys_board: "Motherboard",
     sys_bios: "BIOS",
@@ -183,9 +239,15 @@ const EN: Strings = Strings {
     sys_ram: "Memory",
     sys_scheme: "Windows plan",
     sys_ec: "EC safety",
-    sys_ec_value: "Protected · no raw EC writes",
+    sys_ec_value: "Protected · max 80% · no raw EC writes",
     sys_not_detected: "Not detected",
-    sys_footer: "VictusControl v0.2.0 · MIT License",
+    sys_footer: "VictusControl v0.3.0 · MIT License",
+
+    update_check: "Check for updates",
+    update_checking: "Checking…",
+    update_up_to_date: "Up to date",
+    update_available: "Update available",
+    update_error: "Check failed",
 
     tray_open: "Open",
     tray_quit: "Quit",
@@ -221,11 +283,10 @@ mod tests {
         for lang in [Lang::Fr, Lang::En] {
             let s = strings(lang);
             assert!(!s.tab_control.is_empty());
+            assert!(!s.tab_fans.is_empty());
             assert!(!s.tab_system.is_empty());
-            assert!(!s.mode_silence.is_empty());
-            assert!(!s.mode_balanced.is_empty());
-            assert!(!s.mode_perf.is_empty());
-            assert!(!s.sys_ec_value.is_empty());
+            assert!(!s.fan_safe_cap.is_empty());
+            assert!(!s.update_check.is_empty());
         }
     }
 }

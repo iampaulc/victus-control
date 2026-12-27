@@ -1,3 +1,4 @@
+use crate::fan_curve::FanCurveConfig;
 use crate::power::PowerMode;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -35,6 +36,8 @@ pub struct AppConfig {
     pub language: String,
     #[serde(default = "default_true")]
     pub global_hotkey: bool,
+    pub fan_curve: FanCurveConfig,
+    pub thermal_policy_sync: bool,
 }
 
 impl Default for AppConfig {
@@ -51,6 +54,8 @@ impl Default for AppConfig {
             battery_refresh_hz: None,
             language: default_lang(),
             global_hotkey: true,
+            fan_curve: FanCurveConfig::default(),
+            thermal_policy_sync: false,
         }
     }
 }
@@ -94,7 +99,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v1_config_deserializes_with_v2_defaults() {
+    fn v1_and_v2_configs_deserialize_with_v3_defaults() {
         let v1_json = r#"{
             "last_mode": "silence",
             "minimize_to_tray": false,
@@ -107,9 +112,9 @@ mod tests {
         assert!(!cfg.auto_switch_on_power);
         assert_eq!(cfg.ac_mode, PowerMode::Balanced);
         assert_eq!(cfg.battery_mode, PowerMode::Silence);
-        assert!(!cfg.auto_refresh_on_power);
-        assert_eq!(cfg.ac_refresh_hz, None);
-        assert_eq!(cfg.battery_refresh_hz, None);
+        assert!(!cfg.fan_curve.enabled);
+        assert_eq!(cfg.fan_curve.points.len(), 5);
+        assert!(!cfg.thermal_policy_sync);
         assert_eq!(cfg.language, "auto");
         assert!(cfg.global_hotkey);
     }

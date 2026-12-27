@@ -2,18 +2,28 @@ use crate::autostart::{is_autostart_enabled, set_autostart};
 use crate::config::{config_path, AppConfig};
 use crate::display::{current_refresh_hz, set_refresh_hz, supported_refresh_hz};
 use crate::hardware::{detect_hardware, HardwareInfo};
+use crate::hp_wmi::{is_elevated, HpWmiClient, HpWmiStatus, ThermalPolicy};
 use crate::i18n::{strings, Lang};
 use crate::power::{apply_mode, mode_label, read_power_state, PowerMode};
 use crate::telemetry::{GpuState, TelemetrySampler};
+use crate::update::check_latest_release;
 use serde::Serialize;
 use std::io::Write;
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialTab {
+    Control,
+    Fans,
+    System,
+}
+
 #[derive(Serialize)]
 struct StatusReport {
     version: &'static str,
+    elevated: bool,
     power: crate::power::PowerState,
     refresh_hz: Option<u32>,
     supported_refresh_hz: Vec<u32>,
@@ -25,9 +35,21 @@ struct StatusReport {
 #[derive(Serialize)]
 struct InfoReport {
     version: &'static str,
+    elevated: bool,
     hardware: HardwareInfo,
     refresh_hz: Option<u32>,
     supported_refresh_hz: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct FanStatusReport {
+    elevated: bool,
+    wmi_status: HpWmiStatus,
+    fan_cpu_rpm: Option<u16>,
+    fan_gpu_rpm: Option<u16>,
+    cpu_temp_c: Option<f32>,
+    curve_enabled: bool,
+    max_safe_fan_pct: u8,
 }
 
 fn attach_parent_console_if_needed() {
@@ -42,16 +64,24 @@ fn attach_parent_console_if_needed() {
 }
 
 fn print_help() {
-    println!("VictusControl v{} — Universal safe power utility for HP Victus/Omen & Windows", env!("CARGO_PKG_VERSION"));
+    println!(
+        "VictusControl v{} — Universal safe power & fan utility for HP Victus/Omen",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Usage:");
     println!("  VictusControl.exe                                 Launch GUI");
     println!("  VictusControl.exe --minimized                     Start minimized to tray");
+    println!("  VictusControl.exe --tab <control|fans|system>     Open specific tab");
     println!("  VictusControl.exe --mode <quiet|balanced|perf>    Switch power profile");
-    println!("  VictusControl.exe --refresh <hz>                  Switch primary display refresh rate");
-    println!("  VictusControl.exe --status [--json]               Show current state & telemetry");
-    println!("  VictusControl.exe --info [--json]                 Show detected hardware info");
+    println!("  VictusControl.exe --refresh <hz>                  Switch display refresh rate");
+    println!("  VictusControl.exe --fan-status [--json]           Show HP WMI fan/temp status");
+    println!("  VictusControl.exe --fan-policy <cool|auto|perf>   Set BIOS thermal policy (Admin)");
+    println!("  VictusControl.exe --fan-curve <on|off>            Enable/disable custom fan curve");
+    println!("  VictusControl.exe --status [--json]               Show state & telemetry");
+    println!("  VictusControl.exe --info [--json]                 Show detected hardware");
     println!("  VictusControl.exe --autostart <on|off>            Toggle startup Run key");
     println!("  VictusControl.exe --lang <auto|fr|en>             Set UI language");
+    println!("  VictusControl.exe --check-update [--json]         Check GitHub latest release");
     println!("  VictusControl.exe --version                       Print version");
     println!("  VictusControl.exe --help                          Show this help");
 }
@@ -60,8 +90,19 @@ pub fn has_minimized_flag(args: &[String]) -> bool {
     args.iter().any(|a| a == "--minimized" || a == "-m")
 }
 
-/// Handles CLI flags if present. Returns `Some(exit_code)` to exit immediately,
-/// or `None` to proceed with launching the GUI.
+pub fn parse_initial_tab(args: &[String]) -> InitialTab {
+    if let Some(pos) = args.iter().position(|a| a == "--tab") {
+        if let Some(val) = args.get(pos + 1) {
+            return match val.trim().to_ascii_lowercase().as_str() {
+                "fans" | "fan" | "ventilateurs" => InitialTab::Fans,
+                "system" | "systeme" | "sys" => InitialTab::System,
+                _ => InitialTab::Control,
+            };
+        }
+    }
+    InitialTab::Control
+}
+
 pub fn handle_cli(args: &[String]) -> Option<i32> {
     if args.is_empty() {
         return None;
@@ -76,6 +117,10 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
                 | "--refresh"
                 | "--autostart"
                 | "--lang"
+                | "--fan-status"
+                | "--fan-policy"
+                | "--fan-curve"
+                | "--check-update"
                 | "--version"
                 | "-V"
                 | "--help"
@@ -98,6 +143,121 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("VictusControl {}", env!("CARGO_PKG_VERSION"));
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if args.iter().any(|a| a == "--check-update") {
+        match check_latest_release() {
+            Ok(info) => {
+                if wants_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&info).unwrap_or_default()
+                    );
+                } else if info.has_update {
+                    println!(
+                        "Update available: v{} -> v{} ({})",
+                        info.current_version, info.latest_version, info.release_url
+                    );
+                } else {
+                    println!("Up to date (v{})", info.current_version);
+                }
+                let _ = std::io::stdout().flush();
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("Update check failed: {e}");
+                return Some(1);
+            }
+        }
+    }
+
+    if args.iter().any(|a| a == "--fan-status") {
+        let cfg = AppConfig::load();
+        let wmi = HpWmiClient::probe();
+        let (fan_cpu_rpm, fan_gpu_rpm) = wmi.read_fan_rpms();
+        let cpu_temp_c = wmi.read_cpu_temp_wmi();
+        let status = wmi.status();
+        let report = FanStatusReport {
+            elevated: is_elevated(),
+            wmi_status: status,
+            fan_cpu_rpm,
+            fan_gpu_rpm,
+            cpu_temp_c,
+            curve_enabled: cfg.fan_curve.enabled,
+            max_safe_fan_pct: crate::fan_curve::MAX_SAFE_FAN_PCT,
+        };
+        if wants_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        } else {
+            println!("Elevated        : {}", report.elevated);
+            println!("HP WMI status   : {:?}", report.wmi_status);
+            println!(
+                "Fan CPU / GPU   : {} / {} RPM",
+                fan_cpu_rpm.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+                fan_gpu_rpm.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+            );
+            println!(
+                "CPU temp (WMI)  : {} °C",
+                cpu_temp_c.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into())
+            );
+            println!(
+                "Custom curve    : {} (hard cap {}%)",
+                if report.curve_enabled { "on" } else { "off" },
+                report.max_safe_fan_pct
+            );
+        }
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--fan-policy") {
+        let Some(raw) = args.get(pos + 1) else {
+            eprintln!("Usage: --fan-policy cool | auto | perf");
+            return Some(2);
+        };
+        let Some(policy) = ThermalPolicy::from_str_loose(raw) else {
+            eprintln!("Invalid fan policy '{raw}' (expected: cool, auto, perf)");
+            return Some(2);
+        };
+        let wmi = HpWmiClient::probe();
+        match wmi.set_thermal_policy(policy) {
+            Ok(()) => {
+                println!("Thermal policy: {:?}", policy);
+                let _ = std::io::stdout().flush();
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return Some(1);
+            }
+        }
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--fan-curve") {
+        let Some(raw) = args.get(pos + 1) else {
+            eprintln!("Usage: --fan-curve on | off");
+            return Some(2);
+        };
+        let enabled = match raw.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => true,
+            "off" | "false" | "0" => false,
+            _ => {
+                eprintln!("Invalid value '{raw}' (expected: on | off)");
+                return Some(2);
+            }
+        };
+        let mut cfg = AppConfig::load();
+        cfg.fan_curve.enabled = enabled;
+        if let Err(e) = cfg.save() {
+            eprintln!("{e}");
+            return Some(1);
+        }
+        println!("Fan curve: {}", if enabled { "on" } else { "off" });
         let _ = std::io::stdout().flush();
         return Some(0);
     }
@@ -215,9 +375,11 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
         let hardware = detect_hardware();
         let refresh_hz = current_refresh_hz();
         let supported = supported_refresh_hz();
+        let elevated = is_elevated();
         if wants_json {
             let report = InfoReport {
                 version: env!("CARGO_PKG_VERSION"),
+                elevated,
                 hardware,
                 refresh_hz,
                 supported_refresh_hz: supported,
@@ -228,6 +390,7 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
             );
         } else {
             println!("VictusControl v{}", env!("CARGO_PKG_VERSION"));
+            println!("Elevated  : {elevated}");
             println!("Model     : {} ({})", hardware.model, hardware.manufacturer);
             println!("Board     : {}", hardware.board_id);
             println!("BIOS      : {} ({})", hardware.bios_version, hardware.bios_date);
@@ -272,10 +435,12 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
         let cfg_path = config_path().display().to_string();
         let refresh_hz = current_refresh_hz();
         let supported = supported_refresh_hz();
+        let elevated = is_elevated();
 
         if wants_json {
             let report = StatusReport {
                 version: env!("CARGO_PKG_VERSION"),
+                elevated,
                 power,
                 refresh_hz,
                 supported_refresh_hz: supported,
@@ -295,6 +460,7 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
                 power.detected_mode.as_id()
             );
             println!("Scheme GUID     : {}", power.active_scheme_guid);
+            println!("Elevated        : {elevated}");
             println!(
                 "CPU max AC/DC   : {} % / {} %",
                 power.ac_max_cpu_pct, power.dc_max_cpu_pct
@@ -317,13 +483,28 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
             );
             println!("Config          : {cfg_path}");
             println!(
-                "CPU             : {} % | {} MHz",
+                "CPU             : {} % | {} MHz | {} °C",
                 telemetry
                     .cpu_pct
                     .map(|v| format!("{v:.1}"))
                     .unwrap_or_else(|| "—".into()),
                 telemetry
                     .cpu_mhz
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                telemetry
+                    .cpu_temp_c
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "—".into()),
+            );
+            println!(
+                "Fans CPU / GPU  : {} / {} RPM",
+                telemetry
+                    .fan_cpu_rpm
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                telemetry
+                    .fan_gpu_rpm
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "—".into()),
             );

@@ -4,7 +4,7 @@ Lightweight, safe, native Rust power & display utility for **HP Victus / Omen** 
 
 - **Single ~320 KB native executable** — no WebView2, no Electron, no .NET runtime, no background services.
 - **~0.5–2 MB RAM & 0.00% idle CPU** when minimized to tray (true zero polling).
-- **Safe by design**: zero manual 100% fan commands, zero raw EC writes (avoids known HP Victus EC freeze bugs), zero `PawnIO` requirement, zero WMI polling storms.
+- **Safe by design**: zero manual 100% fan commands (`0x27` never called), zero raw EC writes (avoids known HP Victus EC freeze bugs), hard **80% ceiling** on custom fan curves, automatic BIOS Auto handoff on exit / suspend / `≥ 93 °C`, zero `PawnIO` requirement, zero WMI polling storms.
 - **Zero dGPU wakeups**: checks `DEVPKEY_Device_PowerData` before loading `nvml.dll`, so a sleeping RTX dGPU stays in `D3`.
 - **Universal hardware detection**: dynamically reads model, motherboard, BIOS, CPU, dGPU, iGPU, RAM, battery state, and monitor refresh rates at runtime.
 
@@ -20,6 +20,11 @@ Lightweight, safe, native Rust power & display utility for **HP Victus / Omen** 
 - **Event-driven AC / battery automation** (`WM_POWERBROADCAST`, zero polling): optional automatic mode & refresh rate switching when unplugging/plugging in.
 - **Live minimal telemetry** (paused completely when hidden to tray): CPU `%` & effective boost `MHz`, RAM usage, AC/battery %, and NVIDIA dGPU `°C / W / %` (only when already in `D0`, otherwise `Sleeping (D3)`).
 - **Bilingual UI (FR / EN)** with automatic Windows locale detection and manual switcher.
+- **Optional elevated HP WMI fan & thermal control** (`asInvoker` manifest — zero forced UAC on boot):
+  - Read-only fan RPM (`0x2D` / `0x11`) & ACPI CPU temperature when elevated.
+  - BIOS thermal policy switcher (`Cool` / `Auto` / `Perf`, `0x1A`).
+  - Interactive 5-point custom fan curve with step-down hysteresis, **hard 80% cap**, and emergency BIOS Auto handoff at `≥ 93 °C`.
+- **On-demand GitHub update checker** via native WinHTTP (zero background polling).
 - **Global hotkey** `Ctrl+Alt+V` (optional, silently ignores conflicts).
 - **Startup toggle** via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
@@ -28,6 +33,11 @@ Lightweight, safe, native Rust power & display utility for **HP Victus / Omen** 
 ```powershell
 VictusControl.exe --mode quiet|balanced|perf
 VictusControl.exe --refresh 60|144
+VictusControl.exe --tab control|fans|system
+VictusControl.exe --fan-status [--json]
+VictusControl.exe --fan-policy cool|auto|perf
+VictusControl.exe --fan-curve on|off
+VictusControl.exe --check-update [--json]
 VictusControl.exe --status [--json]
 VictusControl.exe --info [--json]
 VictusControl.exe --autostart on|off

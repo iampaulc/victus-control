@@ -1,4 +1,5 @@
 use crate::hardware::{find_nvidia_pci_instance, read_power_status, PowerStatusInfo};
+use crate::hp_wmi::{is_elevated, HpWmiClient};
 use serde::Serialize;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
@@ -45,6 +46,8 @@ pub struct TelemetrySnapshot {
     pub ram_total_gb: f32,
     pub gpu_state: GpuState,
     pub power_status: PowerStatusInfo,
+    pub fan_cpu_rpm: Option<u16>,
+    pub fan_gpu_rpm: Option<u16>,
 }
 
 #[repr(C)]
@@ -117,8 +120,6 @@ fn locate_nvidia_devinst() -> Option<u32> {
     (cr == CR_SUCCESS && devinst != 0).then_some(devinst)
 }
 
-/// Reads `CM_POWER_DATA.PD_MostRecentPowerState` (offset 4) via PnP cache.
-/// Strictly read-only — NEVER wakes a sleeping D3 dGPU.
 fn read_devinst_power_state(devinst: u32) -> Option<u32> {
     let mut prop_type = DEVPROPTYPE::default();
     let mut buf = [0u8; 64];
@@ -139,7 +140,6 @@ fn read_devinst_power_state(devinst: u32) -> Option<u32> {
     Some(u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]))
 }
 
-/// Public helper to inspect dGPU PnP power state without waking it.
 pub fn is_dgpu_sleeping_d3() -> Option<bool> {
     let devinst = locate_nvidia_devinst()?;
     let state = read_devinst_power_state(devinst)?;
@@ -178,7 +178,6 @@ struct NvmlClient {
 }
 
 impl NvmlClient {
-    /// Loads `nvml.dll` dynamically. Caller MUST verify the GPU is already in `D0` first!
     fn load() -> Option<Self> {
         unsafe {
             let module = LoadLibraryW(w!("nvml.dll")).ok()?;
@@ -295,7 +294,6 @@ impl PdhPerfCounter {
             return None;
         }
         let mut counter: isize = 0;
-        // English counter name works identically on any Windows display language.
         let status = unsafe {
             PdhAddEnglishCounterW(
                 query,
@@ -350,7 +348,7 @@ impl Drop for PdhPerfCounter {
 
 /// Lightweight telemetry sampler. Never spawns processes, never abuses WMI,
 /// and strictly checks `DEVPKEY_Device_PowerData` before touching NVML.
-/// Call `sample()` ONLY while the window is visible, and call `pause()` when minimizing to tray.
+/// Optional HP WMI fan/temp readings are queried ONLY when elevated.
 pub struct TelemetrySampler {
     prev_times: Option<(u64, u64, u64)>,
     cpu_count: usize,
@@ -359,6 +357,8 @@ pub struct TelemetrySampler {
     gpu_devinst: Option<u32>,
     gpu_searched: bool,
     nvml: Option<NvmlClient>,
+    wmi: Option<HpWmiClient>,
+    wmi_probed: bool,
 }
 
 impl Default for TelemetrySampler {
@@ -385,10 +385,11 @@ impl TelemetrySampler {
             gpu_devinst,
             gpu_searched: true,
             nvml: None,
+            wmi: None,
+            wmi_probed: false,
         }
     }
 
-    /// Releases optional dynamic handles (NVML / PDH) while hidden in tray for 0% idle overhead.
     pub fn pause(&mut self) {
         self.nvml = None;
         self.pdh = None;
@@ -396,7 +397,6 @@ impl TelemetrySampler {
     }
 
     pub fn sample(&mut self) -> TelemetrySnapshot {
-        // CPU load via GetSystemTimes delta (pure kernel32, zero WMI).
         let now_times = read_system_times();
         let cpu_pct = match (self.prev_times, now_times) {
             (Some((pi, pk, pu)), Some((ni, nk, nu))) => {
@@ -415,7 +415,6 @@ impl TelemetrySampler {
         };
         self.prev_times = now_times;
 
-        // Effective CPU frequency (boost-aware via PDH performance % * base MHz).
         if self.pdh.is_none() {
             self.pdh = PdhPerfCounter::open();
         }
@@ -430,9 +429,18 @@ impl TelemetrySampler {
         let (ram_used_gb, ram_total_gb) = read_ram_gb();
         let power_status = read_power_status();
 
-        // CPU temperature is intentionally None when unprivileged:
-        // MSAcpi_ThermalZoneTemperature requires elevation and PawnIO is unused.
-        let cpu_temp_c = None;
+        // Only probe WMI when elevated (zero COM overhead & zero Access Denied errors unprivileged).
+        if !self.wmi_probed && is_elevated() {
+            self.wmi = Some(HpWmiClient::probe());
+            self.wmi_probed = true;
+        }
+        let (cpu_temp_c, fan_cpu_rpm, fan_gpu_rpm) = match self.wmi.as_ref() {
+            Some(wmi) => {
+                let (fc, fg) = wmi.read_fan_rpms();
+                (wmi.read_cpu_temp_wmi(), fc, fg)
+            }
+            None => (None, None, None),
+        };
 
         let gpu_state = self.sample_gpu_safe();
 
@@ -444,6 +452,8 @@ impl TelemetrySampler {
             ram_total_gb,
             gpu_state,
             power_status,
+            fan_cpu_rpm,
+            fan_gpu_rpm,
         }
     }
 
@@ -463,8 +473,6 @@ impl TelemetrySampler {
         };
 
         if pstate != POWER_DEVICE_D0 {
-            // Release any stale NVML handle on D0→D3 transition (no-op if already None)
-            // and skip all NVML queries while sleeping so we never wake the dGPU.
             self.nvml = None;
             return GpuState::SleepingD3;
         }

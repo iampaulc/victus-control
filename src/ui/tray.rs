@@ -36,7 +36,6 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 }
 
 /// Generates a sober, monochrome 32x32 ARGB rounded-square icon with a crisp geometric "V".
-/// Zero loud colors or neon glow — native dark hardware utility style.
 pub fn create_monochrome_icon() -> HICON {
     const SIZE: i32 = 32;
 
@@ -44,7 +43,7 @@ pub fn create_monochrome_icon() -> HICON {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: SIZE,
-            biHeight: -SIZE, // top-down DIB
+            biHeight: -SIZE,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -98,7 +97,6 @@ pub fn create_monochrome_icon() -> HICON {
                     continue;
                 }
 
-                // Matte graphite base (#18181B) with crisp subtle hairline border (#3B3B45)
                 let mut r = 24.0_f32;
                 let mut g = 24.0_f32;
                 let mut b = 27.0_f32;
@@ -109,7 +107,6 @@ pub fn create_monochrome_icon() -> HICON {
                 g = g * (1.0 - edge_mix) + 74.0 * edge_mix;
                 b = b * (1.0 - edge_mix) + 86.0 * edge_mix;
 
-                // Crisp monochrome geometric "V" (#F2F2F4)
                 let d_left = sdf_seg(px, py, 9.0, 9.8, 15.5, 22.4);
                 let d_right = sdf_seg(px, py, 22.0, 9.8, 15.5, 22.4);
                 let d_v = d_left.min(d_right);
@@ -119,7 +116,6 @@ pub fn create_monochrome_icon() -> HICON {
                 g = g * (1.0 - v_alpha) + 242.0 * v_alpha;
                 b = b * (1.0 - v_alpha) + 244.0 * v_alpha;
 
-                // Premultiplied alpha
                 let a_u8 = (box_alpha * 255.0).round().clamp(0.0, 255.0) as u32;
                 let r_u8 = (r * box_alpha).round().clamp(0.0, 255.0) as u32;
                 let g_u8 = (g * box_alpha).round().clamp(0.0, 255.0) as u32;
@@ -232,7 +228,6 @@ impl Drop for TrayIcon {
     }
 }
 
-/// Shows the native dark context menu at the cursor position and returns the chosen command ID.
 pub fn show_context_menu(
     hwnd: HWND,
     current_mode: PowerMode,
