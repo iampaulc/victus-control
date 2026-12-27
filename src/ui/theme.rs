@@ -25,10 +25,8 @@ pub const TELEM_ROW_H: f32 = 31.0;
 
 pub const REFRESH_ROW_Y: f32 = 276.0;
 pub const CONTROL_SEG_ROW_H: f32 = 32.0;
-
 pub const OMEN_ROW_GAP: f32 = 2.0;
-
-pub const OPT_ROW_H: f32 = 22.5;
+pub const OPT_ROW_H: f32 = 22.0;
 
 // Fans tab anchors
 pub const FAN_READOUT_Y: f32 = 58.0;
@@ -42,7 +40,7 @@ pub const PLOT_Y: f32 = GRAPH_BOX_Y + 14.0;
 pub const PLOT_W: f32 = CONTENT_W - 48.0;
 pub const PLOT_H: f32 = GRAPH_BOX_H - 36.0;
 pub const FAN_TEMP_MIN: f32 = 30.0;
-pub const FAN_TEMP_MAX: f32 = 95.0;
+pub const FAN_TEMP_MAX: f32 = 92.0;
 pub const FAN_CTRL_Y: f32 = 392.0;
 pub const FAN_CTRL_H: f32 = 26.0;
 pub const FAN_RYZEN_Y: f32 = 428.0;
@@ -188,6 +186,7 @@ pub struct HitCtx<'a> {
     pub tab: ActiveTab,
     pub supported_hz: &'a [u32],
     pub is_elevated: bool,
+    pub admin_autostart_active: bool,
     pub has_policy: bool,
     pub has_fan_ctrl: bool,
     pub ryzen_detected: bool,
@@ -250,14 +249,18 @@ pub fn options_block_top(has_multi_refresh: bool) -> f32 {
     omen_row_y(has_multi_refresh) + CONTROL_SEG_ROW_H + 10.0
 }
 
-pub fn visible_options(has_multi_refresh: bool, is_elevated: bool) -> Vec<OptionKey> {
+pub fn visible_options(
+    has_multi_refresh: bool,
+    is_elevated: bool,
+    admin_autostart_active: bool,
+) -> Vec<OptionKey> {
     let mut opts = Vec::with_capacity(6);
     opts.push(OptionKey::AutoPower);
     if has_multi_refresh {
         opts.push(OptionKey::AutoRefresh);
     }
     opts.push(OptionKey::Autostart);
-    if is_elevated {
+    if is_elevated || admin_autostart_active {
         opts.push(OptionKey::AdminAutostart);
     }
     opts.push(OptionKey::MinimizeToTray);
@@ -266,11 +269,11 @@ pub fn visible_options(has_multi_refresh: bool, is_elevated: bool) -> Vec<Option
 }
 
 pub fn option_row_rect(index: usize, has_multi_refresh: bool) -> LogicalRect {
-    let start_y = options_block_top(has_multi_refresh) + 22.0;
+    let start_y = options_block_top(has_multi_refresh) + 21.0;
     LogicalRect::new(PAD_X, start_y + index as f32 * OPT_ROW_H, CONTENT_W, OPT_ROW_H)
 }
 
-// Fans tab geometry
+// Fans tab geometry (clean gap between toggle and keep-alive label)
 pub const fn fan_admin_btn_rect() -> LogicalRect {
     LogicalRect::new(PAD_X + CONTENT_W - 112.0, FAN_BANNER_Y + 6.0, 102.0, 26.0)
 }
@@ -290,7 +293,11 @@ pub const fn fan_graph_box_rect() -> LogicalRect {
 }
 
 pub const fn fan_curve_toggle_rect() -> LogicalRect {
-    LogicalRect::new(PAD_X, FAN_CTRL_Y, CONTENT_W - 182.0, FAN_CTRL_H)
+    LogicalRect::new(PAD_X, FAN_CTRL_Y, CONTENT_W - 196.0, FAN_CTRL_H)
+}
+
+pub const fn fan_keepalive_rect() -> LogicalRect {
+    LogicalRect::new(PAD_X + CONTENT_W - 186.0, FAN_CTRL_Y, 82.0, FAN_CTRL_H)
 }
 
 pub const fn fan_curve_reset_rect() -> LogicalRect {
@@ -328,7 +335,7 @@ pub const fn hide_button_rect() -> LogicalRect {
     LogicalRect::new(PAD_X + CONTENT_W - 88.0, FOOTER_Y + 8.0, 88.0, 28.0)
 }
 
-// Graph coordinate mapping helpers
+// Graph coordinate mapping helpers (30..=92 °C, 0..=80 % hard cap)
 pub fn temp_to_x(temp_c: f32) -> f32 {
     let t = ((temp_c - FAN_TEMP_MIN) / (FAN_TEMP_MAX - FAN_TEMP_MIN)).clamp(0.0, 1.0);
     PLOT_X + t * PLOT_W
@@ -387,11 +394,20 @@ pub fn hit_test(px: f32, py: f32, ctx: &HitCtx<'_>) -> Option<HitTarget> {
                 }
             }
             for (i, act) in OMEN_ACTIONS.iter().copied().enumerate() {
+                if act == OmenKeyAction::ToggleRefresh && !has_multi_hz {
+                    continue;
+                }
                 if omen_segment_rect(i, has_multi_hz).contains(px, py) {
                     return Some(HitTarget::OmenKey(act));
                 }
             }
-            for (i, opt) in visible_options(has_multi_hz, ctx.is_elevated).into_iter().enumerate() {
+            for (i, opt) in visible_options(has_multi_hz, ctx.is_elevated, ctx.admin_autostart_active)
+                .into_iter()
+                .enumerate()
+            {
+                if opt == OptionKey::AdminAutostart && !ctx.is_elevated {
+                    continue;
+                }
                 if option_row_rect(i, has_multi_hz).contains(px, py) {
                     return Some(HitTarget::OptionRow(opt));
                 }
@@ -421,12 +437,12 @@ pub fn hit_test(px: f32, py: f32, ctx: &HitCtx<'_>) -> Option<HitTarget> {
                 if fan_curve_toggle_rect().contains(px, py) {
                     return Some(HitTarget::FanCurveToggle);
                 }
+                if fan_curve_reset_rect().contains(px, py) {
+                    return Some(HitTarget::FanCurveReset);
+                }
             }
             if ctx.is_elevated && ctx.ryzen_detected && fan_ryzen_rect().contains(px, py) {
                 return Some(HitTarget::RyzenToggle);
-            }
-            if fan_curve_reset_rect().contains(px, py) {
-                return Some(HitTarget::FanCurveReset);
             }
         }
         ActiveTab::System => {

@@ -17,10 +17,13 @@ impl Lang {
     }
 
     pub fn resolve(pref: &str) -> Self {
-        match pref.trim().to_ascii_lowercase().as_str() {
-            "fr" | "fr-fr" | "french" => Self::Fr,
-            "en" | "en-us" | "en-gb" | "english" => Self::En,
-            _ => Self::detect_system(),
+        let lower = pref.trim().to_ascii_lowercase();
+        if lower == "fr" || lower.starts_with("fr-") || lower == "french" {
+            Self::Fr
+        } else if lower == "en" || lower.starts_with("en-") || lower == "english" {
+            Self::En
+        } else {
+            Self::detect_system()
         }
     }
 
@@ -191,7 +194,7 @@ const FR: Strings = Strings {
     sys_ec: "Sécurité EC",
     sys_ec_value: "Protégé · max 80 % · sans écriture brute",
     sys_not_detected: "Non détecté",
-    sys_footer: "VictusControl v0.5.0 · Licence MIT",
+    sys_footer: concat!("VictusControl v", env!("CARGO_PKG_VERSION"), " · Licence MIT"),
 
     gpu_wake_btn: "Qui réveille le GPU ?",
     gpu_wake_none: "Aucun processus actif",
@@ -281,7 +284,7 @@ const EN: Strings = Strings {
     sys_ec: "EC safety",
     sys_ec_value: "Protected · max 80% · no raw EC writes",
     sys_not_detected: "Not detected",
-    sys_footer: "VictusControl v0.5.0 · MIT License",
+    sys_footer: concat!("VictusControl v", env!("CARGO_PKG_VERSION"), " · MIT License"),
 
     gpu_wake_btn: "What wakes the GPU?",
     gpu_wake_none: "No active processes",
@@ -317,8 +320,10 @@ mod tests {
     fn resolve_honors_explicit_codes() {
         assert_eq!(Lang::resolve("fr"), Lang::Fr);
         assert_eq!(Lang::resolve("FR-FR"), Lang::Fr);
+        assert_eq!(Lang::resolve("fr-CA"), Lang::Fr);
         assert_eq!(Lang::resolve("en"), Lang::En);
         assert_eq!(Lang::resolve("en-US"), Lang::En);
+        assert_eq!(Lang::resolve("en-AU"), Lang::En);
         assert_eq!(Lang::Fr.as_code(), "fr");
         assert_eq!(Lang::En.as_code(), "en");
     }

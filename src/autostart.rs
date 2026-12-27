@@ -5,8 +5,9 @@ use std::process::Command;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -35,13 +36,14 @@ pub fn is_autostart_enabled() -> bool {
         return false;
     }
 
+    let mut val_type = REG_VALUE_TYPE::default();
     let mut data_len: u32 = 0;
     let query = unsafe {
         RegQueryValueExW(
             hkey,
             PCWSTR(val_name.as_ptr()),
             None,
-            None,
+            Some(&mut val_type),
             None,
             Some(&mut data_len),
         )
@@ -49,13 +51,14 @@ pub fn is_autostart_enabled() -> bool {
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    query == ERROR_SUCCESS && data_len > 2
+    query == ERROR_SUCCESS && (val_type == REG_SZ || val_type.0 == 2 /* REG_EXPAND_SZ */) && data_len > 2
 }
 
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     if enabled {
-        // Avoid double-launch if the elevated Task Scheduler entry was active.
-        let _ = set_admin_autostart_internal(false);
+        // Refuse standard Run entry if an elevated task exists and cannot be removed,
+        // preventing silent double-launches at logon.
+        set_admin_autostart_internal(false)?;
     }
     set_hkcu_run_internal(enabled)
 }
@@ -65,22 +68,26 @@ fn set_hkcu_run_internal(enabled: bool) -> Result<(), String> {
     let val_name = to_wide_null(APP_VALUE_NAME);
     let mut hkey = HKEY::default();
     let status = unsafe {
-        RegOpenKeyExW(
+        RegCreateKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             0,
+            None,
+            REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
+            None,
             &mut hkey,
+            None,
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(format!("HKCU Run open failed (code {})", status.0));
+        return Err(format!("HKCU Run open/create failed (code {})", status.0));
     }
 
     let result = if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Executable path not found: {e}"))?;
-        let command = format!("\"{}\" --minimized", exe.display());
+        let command = format!("\"{}\" --minimized", exe.to_string_lossy());
         let wide = to_wide_null(&command);
         let bytes =
             unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
@@ -115,13 +122,12 @@ pub fn is_admin_autostart_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Configures opt-in elevated autostart via Task Scheduler (`ONLOGON /RL HIGHEST`) so users
-/// who want WMI fan control at login avoid UAC prompts. Keeps `app.manifest` at `asInvoker`.
-/// Disables the standard HKCU Run entry when enabling to prevent double-launches.
+/// Configures opt-in elevated autostart via Task Scheduler (`ONLOGON /RL HIGHEST`).
+/// Keeps `app.manifest` at `asInvoker` and ensures HKCU Run is removed when enabled.
 pub fn set_admin_autostart(enabled: bool) -> Result<(), String> {
     set_admin_autostart_internal(enabled)?;
     if enabled {
-        let _ = set_hkcu_run_internal(false);
+        set_hkcu_run_internal(false)?;
     }
     Ok(())
 }
@@ -130,7 +136,7 @@ fn set_admin_autostart_internal(enabled: bool) -> Result<(), String> {
     if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Executable path not found: {e}"))?;
-        let tr = format!("\"{}\" --minimized", exe.display());
+        let tr = format!("\"{}\" --minimized", exe.to_string_lossy());
         let output = Command::new("schtasks")
             .args([
                 "/Create", "/TN", TASK_NAME, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
@@ -149,13 +155,24 @@ fn set_admin_autostart_internal(enabled: bool) -> Result<(), String> {
             })
         }
     } else {
+        // First check if the task even exists so unprivileged callers don't falsely fail.
+        if !is_admin_autostart_enabled() {
+            return Ok(());
+        }
         let output = Command::new("schtasks")
             .args(["/Delete", "/TN", TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        match output {
-            Ok(_) => Ok(()),
-            Err(e) => Err(format!("schtasks delete failed: {e}")),
+            .output()
+            .map_err(|e| format!("schtasks delete failed: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                "Removing admin autostart task requires elevation".to_string()
+            } else {
+                format!("schtasks delete failed: {err}")
+            })
         }
     }
 }

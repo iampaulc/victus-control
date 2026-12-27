@@ -6,20 +6,19 @@ use crate::omen_key::OmenKeyAction;
 use crate::power::{mode_hint, mode_label, PowerMode, PowerState};
 use crate::ui::theme::{
     self, color_f, fan_admin_btn_rect, fan_curve_reset_rect, fan_curve_toggle_rect,
-    fan_graph_box_rect, fan_policy_rail_rect, fan_policy_segment_rect, fan_ryzen_rect,
-    gpu_wake_btn_rect, hide_button_rect, lang_en_rect, lang_fr_rect, mode_rail_rect,
-    mode_segment_rect, omen_rail_rect, omen_row_y, omen_segment_rect, option_row_rect,
-    options_block_top, pct_to_y, refresh_rail_rect, refresh_segment_rect, tab_control_rect,
-    tab_fans_rect, tab_system_rect, temp_to_x, update_btn_rect, visible_options, wmi_diag_btn_rect,
-    ActiveTab, FanPolicyUi, HitTarget, LogicalRect, OptionKey, OMEN_ACTIONS,
+    fan_graph_box_rect, fan_keepalive_rect, fan_policy_rail_rect, fan_policy_segment_rect,
+    fan_ryzen_rect, gpu_wake_btn_rect, hide_button_rect, lang_en_rect, lang_fr_rect,
+    mode_rail_rect, mode_segment_rect, omen_rail_rect, omen_row_y, omen_segment_rect,
+    option_row_rect, options_block_top, pct_to_y, refresh_rail_rect, refresh_segment_rect,
+    tab_control_rect, tab_fans_rect, tab_system_rect, temp_to_x, update_btn_rect, visible_options,
+    wmi_diag_btn_rect, ActiveTab, FanPolicyUi, HitTarget, LogicalRect, OptionKey, OMEN_ACTIONS,
 };
 use crate::{GpuState, TelemetrySnapshot};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -122,31 +121,42 @@ struct TextFormats {
 
 pub struct Renderer {
     d2d_factory: ID2D1Factory,
+    dwrite_factory: IDWriteFactory,
     round_stroke: ID2D1StrokeStyle,
     dash_stroke: ID2D1StrokeStyle,
     formats: TextFormats,
+    lang: Lang,
     target: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
     dpi: u32,
+}
+
+struct SmallSeg<'a> {
+    rect: LogicalRect,
+    label: &'a str,
+    active: bool,
+    hovered: bool,
+    enabled: bool,
 }
 
 fn make_format(
     dw: &IDWriteFactory,
-    family: windows::core::PCWSTR,
     size: f32,
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
     align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
     valign: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
     wrap: bool,
+    locale: windows::core::PCWSTR,
 ) -> Result<IDWriteTextFormat> {
     unsafe {
         let fmt = dw.CreateTextFormat(
-            family,
+            w!("Segoe UI Variable Text"),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
-            w!("fr-FR"),
+            locale,
         )?;
         fmt.SetTextAlignment(align)?;
         fmt.SetParagraphAlignment(valign)?;
@@ -169,34 +179,37 @@ fn make_format(
     }
 }
 
-fn create_formats(dw: &IDWriteFactory) -> Result<TextFormats> {
-    let font = w!("Segoe UI Variable Text");
+fn create_formats(dw: &IDWriteFactory, lang: Lang) -> Result<TextFormats> {
+    let loc = match lang {
+        Lang::Fr => w!("fr-FR"),
+        Lang::En => w!("en-US"),
+    };
     Ok(TextFormats {
-        tab: make_format(dw, font, 12.4, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        header_model: make_format(dw, font, 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        seg_label: make_format(dw, font, 12.4, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        seg_small: make_format(dw, font, 11.2, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        hint: make_format(dw, font, 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        section: make_format(dw, font, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        row_label: make_format(dw, font, 11.9, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        row_value: make_format(dw, font, 11.9, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        row_value_muted: make_format(dw, font, 11.7, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        fan_metric_label: make_format(dw, font, 10.2, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
-        fan_metric_value: make_format(dw, font, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        axis: make_format(dw, font, 9.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        axis_right: make_format(dw, font, 9.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        tooltip: make_format(dw, font, 10.4, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        option: make_format(dw, font, 11.6, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        wrap_muted: make_format(dw, font, 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?,
-        footer_lang: make_format(dw, font, 11.2, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        footer_meta: make_format(dw, font, 10.6, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        button: make_format(dw, font, 11.8, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-        button_small: make_format(dw, font, 10.9, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+        tab: make_format(dw, 12.4, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        header_model: make_format(dw, 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        seg_label: make_format(dw, 12.4, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        seg_small: make_format(dw, 11.2, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        hint: make_format(dw, 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        section: make_format(dw, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        row_label: make_format(dw, 11.9, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        row_value: make_format(dw, 11.9, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        row_value_muted: make_format(dw, 11.7, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        fan_metric_label: make_format(dw, 10.2, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false, loc)?,
+        fan_metric_value: make_format(dw, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        axis: make_format(dw, 9.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        axis_right: make_format(dw, 9.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        tooltip: make_format(dw, 10.4, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        option: make_format(dw, 11.6, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        wrap_muted: make_format(dw, 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true, loc)?,
+        footer_lang: make_format(dw, 11.2, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        footer_meta: make_format(dw, 10.6, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        button: make_format(dw, 11.8, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
+        button_small: make_format(dw, 10.9, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, loc)?,
     })
 }
 
 impl Renderer {
-    pub fn new(dpi: u32) -> Result<Self> {
+    pub fn new(dpi: u32, lang: Lang) -> Result<Self> {
         unsafe {
             let d2d_factory: ID2D1Factory =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -218,15 +231,27 @@ impl Renderer {
                 ..Default::default()
             };
             let dash_stroke = d2d_factory.CreateStrokeStyle(&dash_props, None)?;
-            let formats = create_formats(&dwrite_factory)?;
+            let formats = create_formats(&dwrite_factory, lang)?;
             Ok(Self {
                 d2d_factory,
+                dwrite_factory,
                 round_stroke,
                 dash_stroke,
                 formats,
+                lang,
                 target: None,
+                brush: None,
                 dpi: dpi.max(96),
             })
+        }
+    }
+
+    pub fn set_lang(&mut self, lang: Lang) {
+        if self.lang != lang {
+            if let Ok(fmts) = create_formats(&self.dwrite_factory, lang) {
+                self.formats = fmts;
+                self.lang = lang;
+            }
         }
     }
 
@@ -235,7 +260,9 @@ impl Renderer {
         if let Some(rt) = &self.target {
             unsafe {
                 rt.SetDpi(self.dpi as f32, self.dpi as f32);
-                let _ = rt.Resize(&D2D_SIZE_U { width, height });
+                if width > 0 && height > 0 {
+                    let _ = rt.Resize(&D2D_SIZE_U { width, height });
+                }
             }
         }
     }
@@ -251,9 +278,14 @@ impl Renderer {
         }
     }
 
-    fn ensure_target(&mut self, hwnd: HWND, width: u32, height: u32) -> Result<ID2D1HwndRenderTarget> {
-        if let Some(rt) = &self.target {
-            return Ok(rt.clone());
+    fn ensure_target(
+        &mut self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+    ) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)> {
+        if let (Some(rt), Some(brush)) = (&self.target, &self.brush) {
+            return Ok((rt.clone(), brush.clone()));
         }
         unsafe {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -277,8 +309,10 @@ impl Renderer {
             let rt = self.d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            let brush = rt.CreateSolidColorBrush(&color_f(theme::TEXT_PRIMARY, 1.0), None)?;
             self.target = Some(rt.clone());
-            Ok(rt)
+            self.brush = Some(brush.clone());
+            Ok((rt, brush))
         }
     }
 
@@ -286,22 +320,15 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
-        let rt = match self.ensure_target(hwnd, width, height) {
-            Ok(rt) => rt,
+        self.set_lang(state.lang);
+        let (rt, brush) = match self.ensure_target(hwnd, width, height) {
+            Ok(pair) => pair,
             Err(_) => return,
         };
 
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&color_f(theme::BG_WINDOW, 1.0)));
-
-            let brush = match rt.CreateSolidColorBrush(&color_f(theme::TEXT_PRIMARY, 1.0), None) {
-                Ok(b) => b,
-                Err(_) => {
-                    let _ = rt.EndDraw(None, None);
-                    return;
-                }
-            };
 
             self.draw_header(&rt, &brush, state);
 
@@ -314,6 +341,7 @@ impl Renderer {
             self.draw_footer(&rt, &brush, state);
 
             if rt.EndDraw(None, None).is_err() {
+                self.brush = None;
                 self.target = None;
             }
         }
@@ -435,12 +463,7 @@ impl Renderer {
         }
 
         let model_label = shorten_model_name(&state.hardware.model);
-        let model_rect = LogicalRect::new(
-            theme::PAD_X + 236.0,
-            0.0,
-            theme::CONTENT_W - 236.0,
-            theme::HEADER_H,
-        );
+        let model_rect = LogicalRect::new(theme::PAD_X + 236.0, 0.0, theme::CONTENT_W - 236.0, theme::HEADER_H);
         Self::draw_text(rt, brush, &self.formats.header_model, &model_label, model_rect, theme::TEXT_MUTED);
     }
 
@@ -452,7 +475,6 @@ impl Renderer {
     ) {
         let t = strings(state.lang);
 
-        // 1. Flat 3-segment mode control
         let rail = mode_rail_rect();
         Self::fill_round_rect(rt, brush, rail, 6.0, theme::BG_SURFACE, 1.0);
         Self::stroke_round_rect(rt, brush, rail, 6.0, theme::BORDER_SUBTLE, 1.0, 1.0);
@@ -479,22 +501,10 @@ impl Renderer {
 
             if i > 0 && !active && state.active_mode != PowerMode::all()[i - 1] {
                 Self::set_color(brush, theme::BORDER_HAIRLINE, 1.0);
-                rt.DrawLine(
-                    D2D_POINT_2F { x: seg.x, y: seg.y + 8.0 },
-                    D2D_POINT_2F { x: seg.x, y: seg.bottom() - 8.0 },
-                    brush,
-                    1.0,
-                    None,
-                );
+                rt.DrawLine(D2D_POINT_2F { x: seg.x, y: seg.y + 8.0 }, D2D_POINT_2F { x: seg.x, y: seg.bottom() - 8.0 }, brush, 1.0, None);
             }
 
-            let fg = if active {
-                theme::TEXT_PRIMARY
-            } else if hovered {
-                0xD0D0D6
-            } else {
-                theme::TEXT_SECONDARY
-            };
+            let fg = if active { theme::TEXT_PRIMARY } else if hovered { 0xD0D0D6 } else { theme::TEXT_SECONDARY };
             Self::draw_text(rt, brush, &self.formats.seg_label, mode_label(mode, state.lang), seg, fg);
         }
 
@@ -506,15 +516,7 @@ impl Renderer {
             Self::draw_text(rt, brush, &self.formats.hint, mode_hint(state.active_mode, state.lang), hint_rect, theme::TEXT_SECONDARY);
         }
 
-        // 2. Hairline telemetry readout table
-        Self::draw_text(
-            rt,
-            brush,
-            &self.formats.section,
-            t.section_telemetry,
-            LogicalRect::new(theme::PAD_X, theme::TELEM_LABEL_Y, theme::CONTENT_W, 15.0),
-            theme::TEXT_MUTED,
-        );
+        Self::draw_text(rt, brush, &self.formats.section, t.section_telemetry, LogicalRect::new(theme::PAD_X, theme::TELEM_LABEL_Y, theme::CONTENT_W, 15.0), theme::TEXT_MUTED);
         Self::draw_hline(rt, brush, theme::PAD_X, theme::PAD_X + theme::CONTENT_W, theme::TELEM_TOP_Y, theme::BORDER_HAIRLINE);
 
         let cpu_val = if !state.has_sample {
@@ -534,6 +536,7 @@ impl Renderer {
         };
         self.draw_kv_row(rt, brush, &KvRow { index: 0, top_y: theme::TELEM_TOP_Y, row_h: theme::TELEM_ROW_H, label: t.label_cpu, value: &cpu_val, value_muted: false });
 
+        // RAM row with non-overlapping inline 2px bar
         let ram_val = if state.snapshot.ram_total_gb > 0.0 {
             let unit = if state.lang == Lang::Fr { "Go" } else { "GB" };
             format!("{} / {} {}", fmt_dec(state.snapshot.ram_used_gb, state.lang), fmt_dec(state.snapshot.ram_total_gb, state.lang), unit)
@@ -541,15 +544,17 @@ impl Renderer {
             "—".to_string()
         };
         let r1_y = theme::TELEM_TOP_Y + theme::TELEM_ROW_H;
-        self.draw_kv_row(rt, brush, &KvRow { index: 1, top_y: theme::TELEM_TOP_Y, row_h: theme::TELEM_ROW_H, label: t.label_ram, value: &ram_val, value_muted: false });
+        Self::draw_text(rt, brush, &self.formats.row_label, t.label_ram, LogicalRect::new(theme::PAD_X, r1_y, 70.0, theme::TELEM_ROW_H), theme::TEXT_SECONDARY);
         if state.snapshot.ram_total_gb > 0.0 {
             let ratio = (state.snapshot.ram_used_gb / state.snapshot.ram_total_gb).clamp(0.0, 1.0);
+            let bar_x = theme::PAD_X + 76.0;
             let bar_w = 56.0;
-            let bar_x = theme::PAD_X + 104.0;
             let bar_y = r1_y + (theme::TELEM_ROW_H - 2.0) * 0.5;
             Self::fill_round_rect(rt, brush, LogicalRect::new(bar_x, bar_y, bar_w, 2.0), 1.0, theme::ACCENT_TRACK, 1.0);
             Self::fill_round_rect(rt, brush, LogicalRect::new(bar_x, bar_y, (bar_w * ratio).max(2.0), 2.0), 1.0, theme::ACCENT_MONO, 0.85);
         }
+        Self::draw_text(rt, brush, &self.formats.row_value, &ram_val, LogicalRect::new(theme::PAD_X + 142.0, r1_y, theme::CONTENT_W - 142.0, theme::TELEM_ROW_H), theme::TEXT_PRIMARY);
+        Self::draw_hline(rt, brush, theme::PAD_X, theme::PAD_X + theme::CONTENT_W, r1_y + theme::TELEM_ROW_H, theme::BORDER_HAIRLINE);
 
         let (gpu_val, gpu_muted) = match state.snapshot.gpu_state {
             GpuState::SleepingD3 => (t.gpu_sleeping_d3.to_string(), true),
@@ -582,89 +587,74 @@ impl Renderer {
         };
         self.draw_kv_row(rt, brush, &KvRow { index: 3, top_y: theme::TELEM_TOP_Y, row_h: theme::TELEM_ROW_H, label: t.label_power, value: &pwr_val, value_muted: false });
 
-        // 3. Refresh rate row
         let has_multi_hz = state.supported_hz.len() >= 2;
         if has_multi_hz {
-            let lbl = LogicalRect::new(theme::PAD_X, theme::REFRESH_ROW_Y, 150.0, theme::CONTROL_SEG_ROW_H);
-            Self::draw_text(rt, brush, &self.formats.row_label, t.label_refresh, lbl, theme::TEXT_SECONDARY);
-
+            Self::draw_text(rt, brush, &self.formats.row_label, t.label_refresh, LogicalRect::new(theme::PAD_X, theme::REFRESH_ROW_Y, 150.0, theme::CONTROL_SEG_ROW_H), theme::TEXT_SECONDARY);
             let rail = refresh_rail_rect(state.supported_hz.len());
             Self::fill_round_rect(rt, brush, rail, 5.0, theme::BG_SURFACE, 1.0);
             Self::stroke_round_rect(rt, brush, rail, 5.0, theme::BORDER_SUBTLE, 1.0, 1.0);
-
             for (i, hz) in state.supported_hz.iter().copied().enumerate() {
                 let seg = refresh_segment_rect(i, state.supported_hz.len());
-                let active = state.current_hz == Some(hz);
-                let hovered = state.hover == Some(HitTarget::RefreshRate(hz));
-                self.draw_small_seg(rt, brush, seg, &format!("{} Hz", hz), active, hovered);
+                let hz_lbl = format!("{} Hz", hz);
+                self.draw_small_seg(rt, brush, &SmallSeg { rect: seg, label: &hz_lbl, active: state.current_hz == Some(hz), hovered: state.hover == Some(HitTarget::RefreshRate(hz)), enabled: true });
             }
         }
 
-        // 4. OMEN key 4-segment row (Off | App | Mode | Hz)
         let oy = omen_row_y(has_multi_hz);
-        Self::draw_text(
-            rt,
-            brush,
-            &self.formats.row_label,
-            t.omen_key_label,
-            LogicalRect::new(theme::PAD_X, oy, 160.0, theme::CONTROL_SEG_ROW_H),
-            theme::TEXT_SECONDARY,
-        );
+        Self::draw_text(rt, brush, &self.formats.row_label, t.omen_key_label, LogicalRect::new(theme::PAD_X, oy, 160.0, theme::CONTROL_SEG_ROW_H), theme::TEXT_SECONDARY);
         let omen_rail = omen_rail_rect(has_multi_hz);
         Self::fill_round_rect(rt, brush, omen_rail, 5.0, theme::BG_SURFACE, 1.0);
         Self::stroke_round_rect(rt, brush, omen_rail, 5.0, theme::BORDER_SUBTLE, 1.0, 1.0);
         for (i, act) in OMEN_ACTIONS.iter().copied().enumerate() {
             let seg = omen_segment_rect(i, has_multi_hz);
-            let active = state.omen_action == act;
-            let hovered = state.hover == Some(HitTarget::OmenKey(act));
+            let enabled = act != OmenKeyAction::ToggleRefresh || has_multi_hz;
             let label = match act {
                 OmenKeyAction::Disabled => t.omen_off,
                 OmenKeyAction::ToggleWindow => t.omen_toggle,
                 OmenKeyAction::CycleMode => t.omen_mode,
                 OmenKeyAction::ToggleRefresh => t.omen_hz,
             };
-            self.draw_small_seg(rt, brush, seg, label, active, hovered);
+            self.draw_small_seg(rt, brush, &SmallSeg { rect: seg, label, active: state.omen_action == act && enabled, hovered: enabled && state.hover == Some(HitTarget::OmenKey(act)), enabled });
         }
 
-        // 5. Flat native checkboxes
         let opt_top = options_block_top(has_multi_hz);
         Self::draw_text(rt, brush, &self.formats.section, t.section_options, LogicalRect::new(theme::PAD_X, opt_top, theme::CONTENT_W, 15.0), theme::TEXT_MUTED);
         Self::draw_hline(rt, brush, theme::PAD_X, theme::PAD_X + theme::CONTENT_W, opt_top + 18.0, theme::BORDER_HAIRLINE);
 
-        for (i, key) in visible_options(has_multi_hz, state.is_elevated).into_iter().enumerate() {
+        for (i, key) in visible_options(has_multi_hz, state.is_elevated, state.admin_autostart).into_iter().enumerate() {
             let rect = option_row_rect(i, has_multi_hz);
-            let hovered = state.hover == Some(HitTarget::OptionRow(key));
-            let (checked, label) = match key {
-                OptionKey::AutoPower => (state.auto_power, t.opt_auto_power),
-                OptionKey::AutoRefresh => (state.auto_refresh, t.opt_auto_refresh),
-                OptionKey::Autostart => (state.autostart, t.opt_autostart),
-                OptionKey::AdminAutostart => (state.admin_autostart, t.opt_admin_autostart),
-                OptionKey::MinimizeToTray => (state.minimize_to_tray, t.opt_minimize_to_tray),
-                OptionKey::GlobalHotkey => (state.global_hotkey, t.opt_hotkey),
+            let (checked, label, enabled) = match key {
+                OptionKey::AutoPower => (state.auto_power, t.opt_auto_power, true),
+                OptionKey::AutoRefresh => (state.auto_refresh, t.opt_auto_refresh, true),
+                OptionKey::Autostart => (state.autostart, t.opt_autostart, true),
+                OptionKey::AdminAutostart => (state.admin_autostart, t.opt_admin_autostart, state.is_elevated),
+                OptionKey::MinimizeToTray => (state.minimize_to_tray, t.opt_minimize_to_tray, true),
+                OptionKey::GlobalHotkey => (state.global_hotkey, t.opt_hotkey, true),
             };
-            self.draw_checkbox_row(rt, brush, &CheckboxRow { rect, label, checked, hovered, enabled: true });
+            let hovered = enabled && state.hover == Some(HitTarget::OptionRow(key));
+            self.draw_checkbox_row(rt, brush, &CheckboxRow { rect, label, checked, hovered, enabled });
         }
     }
 
-    unsafe fn draw_small_seg(
-        &self,
-        rt: &ID2D1HwndRenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        seg: LogicalRect,
-        label: &str,
-        active: bool,
-        hovered: bool,
-    ) {
-        if active {
-            let inset = LogicalRect::new(seg.x + 2.0, seg.y + 2.0, seg.w - 4.0, seg.h - 4.0);
+    unsafe fn draw_small_seg(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, seg: &SmallSeg<'_>) {
+        if seg.active {
+            let inset = LogicalRect::new(seg.rect.x + 2.0, seg.rect.y + 2.0, seg.rect.w - 4.0, seg.rect.h - 4.0);
             Self::fill_round_rect(rt, brush, inset, 3.0, theme::BG_ACTIVE_SEG, 1.0);
             Self::stroke_round_rect(rt, brush, inset, 3.0, theme::BORDER_ACTIVE, 1.0, 1.0);
-        } else if hovered {
-            let inset = LogicalRect::new(seg.x + 2.0, seg.y + 2.0, seg.w - 4.0, seg.h - 4.0);
+        } else if seg.hovered {
+            let inset = LogicalRect::new(seg.rect.x + 2.0, seg.rect.y + 2.0, seg.rect.w - 4.0, seg.rect.h - 4.0);
             Self::fill_round_rect(rt, brush, inset, 3.0, theme::BG_HOVER, 1.0);
         }
-        let fg = if active { theme::TEXT_PRIMARY } else if hovered { 0xD0D0D6 } else { theme::TEXT_SECONDARY };
-        Self::draw_text(rt, brush, &self.formats.seg_small, label, seg, fg);
+        let fg = if !seg.enabled {
+            0x4C4C55
+        } else if seg.active {
+            theme::TEXT_PRIMARY
+        } else if seg.hovered {
+            0xD0D0D6
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        Self::draw_text(rt, brush, &self.formats.seg_small, seg.label, seg.rect, fg);
     }
 
     unsafe fn draw_fans_tab(
@@ -739,14 +729,12 @@ impl Renderer {
             Self::stroke_round_rect(rt, brush, rail, 5.0, theme::BORDER_SUBTLE, 1.0, 1.0);
             for (i, pol) in FanPolicyUi::all().iter().copied().enumerate() {
                 let seg = fan_policy_segment_rect(i);
-                let active = state.fan_policy == pol;
-                let hov = state.hover == Some(HitTarget::FanPolicy(pol));
                 let text = match pol {
                     FanPolicyUi::Cool => t.fan_policy_cool,
                     FanPolicyUi::Auto => t.fan_policy_auto,
                     FanPolicyUi::Perf => t.fan_policy_perf,
                 };
-                self.draw_small_seg(rt, brush, seg, text, active, hov);
+                self.draw_small_seg(rt, brush, &SmallSeg { rect: seg, label: text, active: state.fan_policy == pol, hovered: state.hover == Some(HitTarget::FanPolicy(pol)), enabled: true });
             }
         }
 
@@ -759,30 +747,22 @@ impl Renderer {
             &CheckboxRow {
                 rect: fan_curve_toggle_rect(),
                 label: t.fan_curve_enable,
-                checked: state.fan_curve_enabled,
+                checked: state.fan_curve_enabled && interactive,
                 hovered: interactive && state.hover == Some(HitTarget::FanCurveToggle),
                 enabled: interactive,
             },
         );
 
         if interactive && state.fan_curve_enabled {
-            Self::draw_text(
-                rt,
-                brush,
-                &self.formats.axis_right,
-                t.fan_keepalive,
-                LogicalRect::new(theme::PAD_X + theme::CONTENT_W - 186.0, theme::FAN_CTRL_Y, 84.0, theme::FAN_CTRL_H),
-                theme::TEXT_MUTED,
-            );
+            Self::draw_text(rt, brush, &self.formats.axis_right, t.fan_keepalive, fan_keepalive_rect(), theme::TEXT_MUTED);
         }
 
         let reset = fan_curve_reset_rect();
-        let reset_hov = state.hover == Some(HitTarget::FanCurveReset);
-        Self::fill_round_rect(rt, brush, reset, 4.0, if reset_hov { theme::BG_HOVER } else { theme::BG_SURFACE }, 1.0);
-        Self::stroke_round_rect(rt, brush, reset, 4.0, if reset_hov { theme::BORDER_ACTIVE } else { theme::BORDER_SUBTLE }, 1.0, 1.0);
-        Self::draw_text(rt, brush, &self.formats.button_small, t.fan_curve_reset, reset, theme::TEXT_SECONDARY);
+        let reset_hov = interactive && state.hover == Some(HitTarget::FanCurveReset);
+        Self::fill_round_rect(rt, brush, reset, 4.0, if reset_hov { theme::BG_HOVER } else { theme::BG_SURFACE }, if interactive { 1.0 } else { 0.45 });
+        Self::stroke_round_rect(rt, brush, reset, 4.0, if reset_hov { theme::BORDER_ACTIVE } else { theme::BORDER_SUBTLE }, if interactive { 1.0 } else { 0.45 }, 1.0);
+        Self::draw_text(rt, brush, &self.formats.button_small, t.fan_curve_reset, reset, if interactive { theme::TEXT_SECONDARY } else { theme::TEXT_MUTED });
 
-        // Compact optional AMD RyzenAdj APU row
         if state.ryzen_detected {
             let can_ryzen = state.is_elevated;
             self.draw_checkbox_row(
@@ -830,15 +810,7 @@ impl Renderer {
                 Self::draw_hline(rt, brush, theme::PLOT_X, theme::PLOT_X + theme::PLOT_W, gy, theme::BORDER_GRID);
             }
             if pct == 0 || pct == 40 || pct == 80 {
-                let lbl = format!("{}%", pct);
-                Self::draw_text(
-                    rt,
-                    brush,
-                    &self.formats.axis_right,
-                    &lbl,
-                    LogicalRect::new(box_r.x + 2.0, gy - 7.0, 28.0, 14.0),
-                    if pct == 80 { theme::TEXT_SECONDARY } else { theme::TEXT_MUTED },
-                );
+                Self::draw_text(rt, brush, &self.formats.axis_right, &format!("{}%", pct), LogicalRect::new(box_r.x + 2.0, gy - 7.0, 28.0, 14.0), if pct == 80 { theme::TEXT_SECONDARY } else { theme::TEXT_MUTED });
             }
         }
 
@@ -867,32 +839,16 @@ impl Renderer {
         };
 
         if pts.len() >= 2 {
-            if let Ok(area_geom) = self.d2d_factory.CreatePathGeometry() {
-                if let Ok(sink) = area_geom.Open() {
-                    let base_y = pct_to_y(0.0);
-                    sink.BeginFigure(D2D_POINT_2F { x: temp_to_x(pts[0].temp_c as f32), y: base_y }, D2D1_FIGURE_BEGIN_FILLED);
-                    for p in pts {
-                        sink.AddLine(D2D_POINT_2F { x: temp_to_x(p.temp_c as f32), y: pct_to_y(p.fan_pct as f32) });
-                    }
-                    sink.AddLine(D2D_POINT_2F { x: temp_to_x(pts[pts.len() - 1].temp_c as f32), y: base_y });
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    let _ = sink.Close();
-                    Self::set_color(brush, theme::ACCENT_MONO, line_alpha * 0.08);
-                    rt.FillGeometry(&area_geom, brush, None);
-                }
-            }
-
-            if let Ok(line_geom) = self.d2d_factory.CreatePathGeometry() {
-                if let Ok(sink) = line_geom.Open() {
-                    sink.BeginFigure(D2D_POINT_2F { x: temp_to_x(pts[0].temp_c as f32), y: pct_to_y(pts[0].fan_pct as f32) }, D2D1_FIGURE_BEGIN_HOLLOW);
-                    for p in &pts[1..] {
-                        sink.AddLine(D2D_POINT_2F { x: temp_to_x(p.temp_c as f32), y: pct_to_y(p.fan_pct as f32) });
-                    }
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    let _ = sink.Close();
-                    Self::set_color(brush, theme::ACCENT_MONO, line_alpha);
-                    rt.DrawGeometry(&line_geom, brush, 1.75, &self.round_stroke);
-                }
+            // Simple Direct2D segment strokes avoid per-frame CreatePathGeometry overhead.
+            Self::set_color(brush, theme::ACCENT_MONO, line_alpha);
+            for w in pts.windows(2) {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: temp_to_x(w[0].temp_c as f32), y: pct_to_y(w[0].fan_pct as f32) },
+                    D2D_POINT_2F { x: temp_to_x(w[1].temp_c as f32), y: pct_to_y(w[1].fan_pct as f32) },
+                    brush,
+                    1.75,
+                    &self.round_stroke,
+                );
             }
         }
 
@@ -962,7 +918,6 @@ impl Renderer {
 
         Self::draw_text(rt, brush, &self.formats.hint, t.msg_safety_note, LogicalRect::new(theme::PAD_X, theme::SYS_NOTE_Y, theme::CONTENT_W, 20.0), theme::TEXT_SECONDARY);
 
-        // Diagnostic buttons row
         let gbtn = gpu_wake_btn_rect();
         let ghov = state.hover == Some(HitTarget::GpuWakeBtn);
         Self::fill_round_rect(rt, brush, gbtn, 4.0, if ghov { theme::BG_HOVER } else { theme::BG_SURFACE }, 1.0);
@@ -979,7 +934,6 @@ impl Renderer {
             Self::draw_text(rt, brush, &self.formats.hint, msg, LogicalRect::new(theme::PAD_X, theme::SYS_DIAG_MSG_Y, theme::CONTENT_W, 18.0), if is_err { theme::TEXT_ERROR } else { theme::TEXT_PRIMARY });
         }
 
-        // Version footer + update checker
         Self::draw_text(rt, brush, &self.formats.hint, t.sys_footer, LogicalRect::new(theme::PAD_X, theme::SYS_META_Y, 215.0, 18.0), theme::TEXT_MUTED);
 
         let ubtn = update_btn_rect();
@@ -999,15 +953,13 @@ impl Renderer {
     unsafe fn draw_kv_row(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, row: &KvRow<'_>) {
         let y = row.top_y + row.index as f32 * row.row_h;
         let label_w = 104.0;
-        let lbl_rect = LogicalRect::new(theme::PAD_X, y, label_w, row.row_h);
-        let val_rect = LogicalRect::new(theme::PAD_X + label_w + 8.0, y, theme::CONTENT_W - label_w - 8.0, row.row_h);
-        Self::draw_text(rt, brush, &self.formats.row_label, row.label, lbl_rect, theme::TEXT_SECONDARY);
+        Self::draw_text(rt, brush, &self.formats.row_label, row.label, LogicalRect::new(theme::PAD_X, y, label_w, row.row_h), theme::TEXT_SECONDARY);
         let (fmt, color) = if row.value_muted {
             (&self.formats.row_value_muted, theme::TEXT_MUTED)
         } else {
             (&self.formats.row_value, theme::TEXT_PRIMARY)
         };
-        Self::draw_text(rt, brush, fmt, row.value, val_rect, color);
+        Self::draw_text(rt, brush, fmt, row.value, LogicalRect::new(theme::PAD_X + label_w + 8.0, y, theme::CONTENT_W - label_w - 8.0, row.row_h), color);
         Self::draw_hline(rt, brush, theme::PAD_X, theme::PAD_X + theme::CONTENT_W, y + row.row_h, theme::BORDER_HAIRLINE);
     }
 
@@ -1016,25 +968,29 @@ impl Renderer {
         let bx = LogicalRect::new(row.rect.x + 1.0, row.rect.y + (row.rect.h - box_sz) * 0.5, box_sz, box_sz);
         let alpha = if row.enabled { 1.0 } else { 0.42 };
 
-        if row.checked && row.enabled {
+        if row.checked {
             Self::fill_round_rect(rt, brush, bx, 3.0, theme::ACCENT_MONO, alpha);
-            if let Ok(geom) = self.d2d_factory.CreatePathGeometry() {
-                if let Ok(sink) = geom.Open() {
-                    sink.BeginFigure(D2D_POINT_2F { x: bx.x + 3.0, y: bx.y + 6.7 }, D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(D2D_POINT_2F { x: bx.x + 5.5, y: bx.y + 9.3 });
-                    sink.AddLine(D2D_POINT_2F { x: bx.x + 10.1, y: bx.y + 3.9 });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    let _ = sink.Close();
-                    Self::set_color(brush, theme::CHECK_MARK_FG, 1.0);
-                    rt.DrawGeometry(&geom, brush, 1.75, &self.round_stroke);
-                }
-            }
+            Self::set_color(brush, theme::CHECK_MARK_FG, 1.0);
+            // Two lightweight DrawLine strokes (zero CreatePathGeometry churn per frame)
+            rt.DrawLine(
+                D2D_POINT_2F { x: bx.x + 3.0, y: bx.y + 6.7 },
+                D2D_POINT_2F { x: bx.x + 5.5, y: bx.y + 9.3 },
+                brush,
+                1.7,
+                &self.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: bx.x + 5.5, y: bx.y + 9.3 },
+                D2D_POINT_2F { x: bx.x + 10.1, y: bx.y + 3.9 },
+                brush,
+                1.7,
+                &self.round_stroke,
+            );
         } else {
             Self::fill_round_rect(rt, brush, bx, 3.0, if row.hovered { theme::BG_HOVER } else { theme::BG_SURFACE }, alpha);
             Self::stroke_round_rect(rt, brush, bx, 3.0, if row.hovered { 0x6A6A76 } else { theme::BORDER_CHECKBOX }, alpha, 1.0);
         }
 
-        let lbl_rect = LogicalRect::new(bx.right() + 9.0, row.rect.y, row.rect.w - box_sz - 12.0, row.rect.h);
         let fg = if !row.enabled {
             theme::TEXT_MUTED
         } else if row.hovered || row.checked {
@@ -1042,7 +998,7 @@ impl Renderer {
         } else {
             theme::TEXT_SECONDARY
         };
-        Self::draw_text(rt, brush, &self.formats.option, row.label, lbl_rect, fg);
+        Self::draw_text(rt, brush, &self.formats.option, row.label, LogicalRect::new(bx.right() + 9.0, row.rect.y, row.rect.w - box_sz - 12.0, row.rect.h), fg);
     }
 
     unsafe fn draw_footer(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, state: &RenderState<'_>) {
@@ -1100,19 +1056,24 @@ fn format_scheme_summary(ps: &PowerState, lang: Lang) -> String {
     } else {
         "?"
     };
-    let boost = match (ps.ac_boost_mode, lang) {
-        (0, Lang::Fr) => "boost coupé",
-        (0, Lang::En) => "boost off",
-        (1, _) => "boost on",
-        (2, Lang::Fr) => "agressif",
-        (2, Lang::En) => "aggressive",
-        (3, Lang::Fr) => "efficace",
-        (3, Lang::En) => "efficient",
-        (4, _) => "eff. agr.",
-        _ => "auto",
-    };
     let pct_suffix = if lang == Lang::Fr { " %" } else { "%" };
-    format!("{} · {}{} · {}", name, ps.ac_max_cpu_pct, pct_suffix, boost)
+    match ps.ac_boost_mode {
+        Some(b) => {
+            let boost = match (b, lang) {
+                (0, Lang::Fr) => "boost coupé",
+                (0, Lang::En) => "boost off",
+                (1, _) => "boost on",
+                (2, Lang::Fr) => "agressif",
+                (2, Lang::En) => "aggressive",
+                (3, Lang::Fr) => "efficace",
+                (3, Lang::En) => "efficient",
+                (4, _) => "eff. agr.",
+                _ => "auto",
+            };
+            format!("{} · {}{} · {}", name, ps.ac_max_cpu_pct, pct_suffix, boost)
+        }
+        None => format!("{} · {}{}", name, ps.ac_max_cpu_pct, pct_suffix),
+    }
 }
 
 fn fmt_dec(v: f32, lang: Lang) -> String {

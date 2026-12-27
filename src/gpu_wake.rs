@@ -1,9 +1,11 @@
-use crate::telemetry::is_dgpu_sleeping_d3;
+use crate::telemetry::{
+    load_nvml_system32, locate_nvidia_devinst_and_bus, is_dgpu_sleeping_d3, resolve_nvml_device,
+};
 use serde::Serialize;
 use std::ffi::c_void;
-use windows::core::{w, PCSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::core::PCSTR;
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, ERROR_INSUFFICIENT_BUFFER};
+use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -24,18 +26,20 @@ pub enum GpuWakeReport {
     Unavailable,
 }
 
+/// Real `nvmlProcessInfo_v2_t` ABI (24 bytes): matches `nvmlDeviceGet*RunningProcesses_v2`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct NvmlProcessInfoV3 {
+struct NvmlProcessInfoV2 {
     pid: u32,
     used_gpu_memory: u64,
     gpu_instance_id: u32,
     compute_instance_id: u32,
 }
 
+/// Real `nvmlProcessInfo_v1_t` ABI (16 bytes): matches unversioned `nvmlDeviceGet*RunningProcesses`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct NvmlProcessInfoV2 {
+struct NvmlProcessInfoV1 {
     pid: u32,
     used_gpu_memory: u64,
 }
@@ -44,86 +48,97 @@ const NVML_ERROR_INSUFFICIENT_SIZE: i32 = 7;
 
 type FnNvmlInit = unsafe extern "C" fn() -> i32;
 type FnNvmlShutdown = unsafe extern "C" fn() -> i32;
-type FnNvmlGetHandleByIndex = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
-type FnNvmlGetProcsV3 = unsafe extern "C" fn(*mut c_void, *mut u32, *mut NvmlProcessInfoV3) -> i32;
 type FnNvmlGetProcsV2 = unsafe extern "C" fn(*mut c_void, *mut u32, *mut NvmlProcessInfoV2) -> i32;
+type FnNvmlGetProcsV1 = unsafe extern "C" fn(*mut c_void, *mut u32, *mut NvmlProcessInfoV1) -> i32;
 
 fn resolve_process_name(pid: u32) -> String {
-    if pid == 0 {
-        return "System".to_string();
+    match pid {
+        0 => return "System Idle Process".to_string(),
+        4 => return "System".to_string(),
+        _ => {}
     }
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return format!("PID {pid}");
         };
-        let mut buf = vec![0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if !ok || len == 0 {
-            return format!("PID {pid}");
+        let mut cap = 512usize;
+        let mut result = format!("PID {pid}");
+        for _ in 0..3 {
+            let mut buf = vec![0u16; cap];
+            let mut len = buf.len() as u32;
+            match QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            ) {
+                Ok(()) if len > 0 => {
+                    let full = String::from_utf16_lossy(&buf[..len as usize]);
+                    result = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+                    break;
+                }
+                Err(e) if e.code().0 as u32 == ERROR_INSUFFICIENT_BUFFER.0 => {
+                    cap *= 2;
+                }
+                _ => break,
+            }
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit(['\\', '/'])
-            .next()
-            .unwrap_or(&full)
-            .to_string()
+        let _ = CloseHandle(handle);
+        result
     }
 }
 
-fn mem_bytes_to_mb(raw: u64) -> Option<u64> {
-    // NVML reports u64::MAX when memory usage is unavailable on WDDM.
-    if raw == u64::MAX || raw == 0 {
+/// Converts NVML memory bytes to MiB (`NVML_VALUE_NOT_AVAILABLE = u64::MAX` -> `None`).
+pub fn mem_bytes_to_mb(raw: u64) -> Option<u64> {
+    if raw == u64::MAX {
         None
     } else {
         Some(raw / (1024 * 1024))
     }
 }
 
-fn query_nvml_list_v3(device: *mut c_void, func: FnNvmlGetProcsV3) -> Vec<(u32, Option<u64>)> {
-    let mut count: u32 = 32;
-    let mut items = vec![NvmlProcessInfoV3::default(); count as usize];
-    let mut rc = unsafe { func(device, &mut count, items.as_mut_ptr()) };
-    if rc == NVML_ERROR_INSUFFICIENT_SIZE && count > 0 && count <= 512 {
-        items.resize(count as usize, NvmlProcessInfoV3::default());
-        rc = unsafe { func(device, &mut count, items.as_mut_ptr()) };
-    }
-    if rc != 0 {
-        return Vec::new();
-    }
-    items
-        .into_iter()
-        .take(count as usize)
-        .map(|p| (p.pid, mem_bytes_to_mb(p.used_gpu_memory)))
-        .collect()
-}
-
 fn query_nvml_list_v2(device: *mut c_void, func: FnNvmlGetProcsV2) -> Vec<(u32, Option<u64>)> {
     let mut count: u32 = 32;
-    let mut items = vec![NvmlProcessInfoV2::default(); count as usize];
-    let mut rc = unsafe { func(device, &mut count, items.as_mut_ptr()) };
-    if rc == NVML_ERROR_INSUFFICIENT_SIZE && count > 0 && count <= 512 {
-        items.resize(count as usize, NvmlProcessInfoV2::default());
-        rc = unsafe { func(device, &mut count, items.as_mut_ptr()) };
-    }
-    if rc != 0 {
+    for _ in 0..4 {
+        let mut items = vec![NvmlProcessInfoV2::default(); count as usize];
+        let rc = unsafe { func(device, &mut count, items.as_mut_ptr()) };
+        if rc == 0 {
+            return items
+                .into_iter()
+                .take(count as usize)
+                .map(|p| (p.pid, mem_bytes_to_mb(p.used_gpu_memory)))
+                .collect();
+        }
+        if rc == NVML_ERROR_INSUFFICIENT_SIZE && count > 0 && count <= 1024 {
+            continue;
+        }
         return Vec::new();
     }
-    items
-        .into_iter()
-        .take(count as usize)
-        .map(|p| (p.pid, mem_bytes_to_mb(p.used_gpu_memory)))
-        .collect()
+    Vec::new()
 }
 
-/// Strictly on-demand inspection of which processes currently hold the NVIDIA dGPU awake.
-/// Checks PnP cached `D3` state FIRST and NEVER wakes a sleeping GPU.
+fn query_nvml_list_v1(device: *mut c_void, func: FnNvmlGetProcsV1) -> Vec<(u32, Option<u64>)> {
+    let mut count: u32 = 32;
+    for _ in 0..4 {
+        let mut items = vec![NvmlProcessInfoV1::default(); count as usize];
+        let rc = unsafe { func(device, &mut count, items.as_mut_ptr()) };
+        if rc == 0 {
+            return items
+                .into_iter()
+                .take(count as usize)
+                .map(|p| (p.pid, mem_bytes_to_mb(p.used_gpu_memory)))
+                .collect();
+        }
+        if rc == NVML_ERROR_INSUFFICIENT_SIZE && count > 0 && count <= 1024 {
+            continue;
+        }
+        return Vec::new();
+    }
+    Vec::new()
+}
+
+/// Strictly on-demand inspection of processes currently holding the NVIDIA dGPU awake.
+/// Checks validated `D3` state FIRST and NEVER wakes a sleeping GPU.
 pub fn inspect_gpu_processes() -> GpuWakeReport {
     match is_dgpu_sleeping_d3() {
         Some(true) => return GpuWakeReport::SleepingD3,
@@ -131,8 +146,10 @@ pub fn inspect_gpu_processes() -> GpuWakeReport {
         Some(false) => {}
     }
 
+    let pci_bus_id = locate_nvidia_devinst_and_bus().and_then(|(_, b)| b);
+
     unsafe {
-        let Ok(module) = LoadLibraryW(w!("nvml.dll")) else {
+        let Some(module) = load_nvml_system32() else {
             return GpuWakeReport::Unavailable;
         };
 
@@ -151,46 +168,41 @@ pub fn inspect_gpu_processes() -> GpuWakeReport {
             let _ = FreeLibrary(module);
             return GpuWakeReport::Unavailable;
         };
-        let Some(get_handle) = opt_sym!(b"nvmlDeviceGetHandleByIndex_v2\0", FnNvmlGetHandleByIndex)
-        else {
-            let _ = FreeLibrary(module);
-            return GpuWakeReport::Unavailable;
-        };
 
         if init() != 0 {
             let _ = FreeLibrary(module);
             return GpuWakeReport::Unavailable;
         }
-        let mut device: *mut c_void = std::ptr::null_mut();
-        if get_handle(0, &mut device) != 0 || device.is_null() {
+        let Some(device) = resolve_nvml_device(module, pci_bus_id.as_deref()) else {
             let _ = shutdown();
             let _ = FreeLibrary(module);
             return GpuWakeReport::Unavailable;
-        }
+        };
 
         let mut raw_entries: Vec<(u32, Option<u64>)> = Vec::new();
-        if let Some(gfx_v3) = opt_sym!(b"nvmlDeviceGetGraphicsRunningProcesses_v3\0", FnNvmlGetProcsV3)
-        {
-            raw_entries.extend(query_nvml_list_v3(device, gfx_v3));
-        } else if let Some(gfx_v2) =
+        if let Some(gfx_v2) =
             opt_sym!(b"nvmlDeviceGetGraphicsRunningProcesses_v2\0", FnNvmlGetProcsV2)
         {
             raw_entries.extend(query_nvml_list_v2(device, gfx_v2));
+        } else if let Some(gfx_v1) =
+            opt_sym!(b"nvmlDeviceGetGraphicsRunningProcesses\0", FnNvmlGetProcsV1)
+        {
+            raw_entries.extend(query_nvml_list_v1(device, gfx_v1));
         }
 
-        if let Some(cmp_v3) = opt_sym!(b"nvmlDeviceGetComputeRunningProcesses_v3\0", FnNvmlGetProcsV3)
-        {
-            raw_entries.extend(query_nvml_list_v3(device, cmp_v3));
-        } else if let Some(cmp_v2) =
+        if let Some(cmp_v2) =
             opt_sym!(b"nvmlDeviceGetComputeRunningProcesses_v2\0", FnNvmlGetProcsV2)
         {
             raw_entries.extend(query_nvml_list_v2(device, cmp_v2));
+        } else if let Some(cmp_v1) =
+            opt_sym!(b"nvmlDeviceGetComputeRunningProcesses\0", FnNvmlGetProcsV1)
+        {
+            raw_entries.extend(query_nvml_list_v1(device, cmp_v1));
         }
 
         let _ = shutdown();
         let _ = FreeLibrary(module);
 
-        // Deduplicate by PID, preserving the largest reported VRAM footprint.
         let mut dedup: Vec<(u32, Option<u64>)> = Vec::new();
         for (pid, mem) in raw_entries {
             if let Some(existing) = dedup.iter_mut().find(|(p, _)| *p == pid) {
@@ -224,9 +236,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nvml_process_info_abi_sizes_match_spec() {
+        assert_eq!(std::mem::size_of::<NvmlProcessInfoV1>(), 16);
+        assert_eq!(std::mem::size_of::<NvmlProcessInfoV2>(), 24);
+    }
+
+    #[test]
     fn mem_bytes_to_mb_handles_wddm_sentinel() {
         assert_eq!(mem_bytes_to_mb(u64::MAX), None);
-        assert_eq!(mem_bytes_to_mb(0), None);
+        assert_eq!(mem_bytes_to_mb(0), Some(0));
         assert_eq!(mem_bytes_to_mb(240 * 1024 * 1024), Some(240));
     }
 

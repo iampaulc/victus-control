@@ -1,9 +1,11 @@
-use crate::fan_curve::FanCurveConfig;
+use crate::fan_curve::{sanitize_hysteresis, sanitize_points, FanCurveConfig};
 use crate::omen_key::OmenKeyAction;
 use crate::power::PowerMode;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn default_true() -> bool {
     true
@@ -20,6 +22,8 @@ fn default_lang() -> String {
 fn default_omen_action() -> OmenKeyAction {
     OmenKeyAction::ToggleWindow
 }
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -71,41 +75,97 @@ impl Default for AppConfig {
 
 pub fn config_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(std::env::temp_dir);
     base.join("VictusControl").join("config.json")
 }
 
 impl AppConfig {
+    /// Clamps and normalizes all untrusted or manually edited config values.
+    pub fn sanitize(&mut self) {
+        self.fan_curve.points = sanitize_points(&self.fan_curve.points);
+        self.fan_curve.hysteresis_c = sanitize_hysteresis(self.fan_curve.hysteresis_c);
+        self.ac_refresh_hz = self.ac_refresh_hz.filter(|&hz| (48..=480).contains(&hz));
+        self.battery_refresh_hz = self
+            .battery_refresh_hz
+            .filter(|&hz| (48..=480).contains(&hz));
+        let lang = self.language.trim().to_ascii_lowercase();
+        self.language = if matches!(lang.as_str(), "auto" | "fr" | "en") {
+            lang
+        } else {
+            default_lang()
+        };
+    }
+
     pub fn load() -> Self {
         let path = config_path();
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-            .unwrap_or_default()
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                cfg
+            }
+            Err(_) => {
+                // Preserve corrupt user config instead of silently overwriting it later.
+                let bak = path.with_extension("json.bak");
+                let _ = fs::copy(&path, &bak);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
+        let mut clean = self.clone();
+        clean.sanitize();
         let path = config_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("Création dossier config impossible : {e}"))?;
+                .map_err(|e| format!("Failed to create config directory: {e}"))?;
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Sérialisation config impossible : {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, &json).map_err(|e| format!("Écriture config temporaire échouée : {e}"))?;
-        if fs::rename(&tmp, &path).is_err() {
-            fs::write(&path, &json).map_err(|e| format!("Écriture config échouée : {e}"))?;
-            let _ = fs::remove_file(&tmp);
+        let json = serde_json::to_string_pretty(&clean)
+            .map_err(|e| format!("Failed to serialize config: {e}"))?;
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+        {
+            let mut file =
+                File::create(&tmp).map_err(|e| format!("Failed to create temp config: {e}"))?;
+            file.write_all(json.as_bytes())
+                .map_err(|e| format!("Failed to write temp config: {e}"))?;
+            let _ = file.sync_all();
         }
-        Ok(())
+
+        // Atomic replace (`MOVEFILE_REPLACE_EXISTING` on Windows); never truncate destination in place.
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        Err(format!(
+            "Failed to replace config file: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".to_string())
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fan_curve::{FanCurvePoint, MAX_HYSTERESIS_C, MAX_SAFE_FAN_PCT};
 
     #[test]
     fn v1_v2_v3_configs_deserialize_with_v05_defaults() {
@@ -128,5 +188,27 @@ mod tests {
         assert!(!cfg.ryzen_limits_enabled);
         assert_eq!(cfg.language, "auto");
         assert!(cfg.global_hotkey);
+    }
+
+    #[test]
+    fn sanitize_enforces_safe_bounds_on_manual_edits() {
+        let mut cfg = AppConfig {
+            fan_curve: FanCurveConfig {
+                enabled: true,
+                points: vec![FanCurvePoint { temp_c: 99, fan_pct: 100 }],
+                hysteresis_c: 255,
+                thermal_policy_sync: false,
+            },
+            ac_refresh_hz: Some(12),
+            battery_refresh_hz: Some(999),
+            language: "klingon".to_string(),
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.fan_curve.points[0].fan_pct, MAX_SAFE_FAN_PCT);
+        assert_eq!(cfg.fan_curve.hysteresis_c, MAX_HYSTERESIS_C);
+        assert_eq!(cfg.ac_refresh_hz, None);
+        assert_eq!(cfg.battery_refresh_hz, None);
+        assert_eq!(cfg.language, "auto");
     }
 }

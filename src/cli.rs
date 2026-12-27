@@ -11,9 +11,9 @@ use crate::ryzen::{detect_ryzenadj, preset_mw};
 use crate::telemetry::{GpuState, TelemetrySampler};
 use crate::update::check_latest_release;
 use serde::Serialize;
-use std::io::Write;
+use std::io::{self, Write};
 use windows::Win32::System::Console::{
-    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,51 +71,88 @@ struct RyzenPresets {
     perf: (u32, u32, u32),
 }
 
+fn out_line(s: &str) {
+    let mut stdout = io::stdout();
+    let _ = writeln!(stdout, "{s}");
+    let _ = stdout.flush();
+}
+
+fn err_line(s: &str) {
+    let mut stderr = io::stderr();
+    let _ = writeln!(stderr, "{s}");
+    let _ = stderr.flush();
+}
+
 fn attach_parent_console_if_needed() {
     unsafe {
-        if let Ok(h) = GetStdHandle(STD_OUTPUT_HANDLE) {
-            if !h.is_invalid() && !h.0.is_null() {
-                return;
-            }
+        let out_ok = GetStdHandle(STD_OUTPUT_HANDLE)
+            .map(|h| !h.is_invalid() && !h.0.is_null())
+            .unwrap_or(false);
+        let err_ok = GetStdHandle(STD_ERROR_HANDLE)
+            .map(|h| !h.is_invalid() && !h.0.is_null())
+            .unwrap_or(false);
+        if out_ok && err_ok {
+            return;
         }
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
 
 fn print_help() {
-    println!(
+    out_line(&format!(
         "VictusControl v{} — Universal safe power & fan utility for HP Victus/Omen",
         env!("CARGO_PKG_VERSION")
-    );
-    println!("Usage:");
-    println!("  VictusControl.exe                                 Launch GUI");
-    println!("  VictusControl.exe --minimized                     Start minimized to tray");
-    println!("  VictusControl.exe --tab <control|fans|system>     Open specific tab");
-    println!("  VictusControl.exe --mode <quiet|balanced|perf>    Switch power profile");
-    println!("  VictusControl.exe --refresh <hz>                  Switch display refresh rate");
-    println!("  VictusControl.exe --omen-key <off|toggle|mode|hz> Configure OMEN key action");
-    println!("  VictusControl.exe --probe-wmi [--json]            Read-only HP WMI diagnostic");
-    println!("  VictusControl.exe --gpu-procs [--json]            Show processes waking dGPU");
-    println!("  VictusControl.exe --ryzen-status [--json]         Show optional RyzenAdj status");
-    println!("  VictusControl.exe --fan-status [--json]           Show HP WMI fan/temp status");
-    println!("  VictusControl.exe --fan-policy <cool|auto|perf>   Set BIOS thermal policy (Admin)");
-    println!("  VictusControl.exe --fan-curve <on|off>            Enable/disable custom fan curve");
-    println!("  VictusControl.exe --status [--json]               Show state & telemetry");
-    println!("  VictusControl.exe --info [--json]                 Show detected hardware");
-    println!("  VictusControl.exe --autostart <on|off>            Toggle startup Run key");
-    println!("  VictusControl.exe --lang <auto|fr|en>             Set UI language");
-    println!("  VictusControl.exe --check-update [--json]         Check GitHub latest release");
-    println!("  VictusControl.exe --version                       Print version");
-    println!("  VictusControl.exe --help                          Show this help");
+    ));
+    out_line("Usage:");
+    out_line("  VictusControl.exe                                 Launch GUI");
+    out_line("  VictusControl.exe --minimized                     Start minimized to tray");
+    out_line("  VictusControl.exe --tab <control|fans|system>     Open specific tab");
+    out_line("  VictusControl.exe --mode <quiet|balanced|perf>    Switch power profile");
+    out_line("  VictusControl.exe --refresh <hz>                  Switch display refresh rate");
+    out_line("  VictusControl.exe --omen-key <off|toggle|mode|hz> Configure OMEN key action");
+    out_line("  VictusControl.exe --probe-wmi [--json]            Read-only HP WMI diagnostic");
+    out_line("  VictusControl.exe --gpu-procs [--json]            Show processes waking dGPU");
+    out_line("  VictusControl.exe --ryzen-status [--json]         Show optional RyzenAdj status");
+    out_line("  VictusControl.exe --fan-status [--json]           Show HP WMI fan/temp status");
+    out_line("  VictusControl.exe --fan-policy <cool|auto|perf>   Set BIOS thermal policy (Admin)");
+    out_line("  VictusControl.exe --fan-curve <on|off>            Enable/disable custom fan curve");
+    out_line("  VictusControl.exe --status [--json]               Show state & telemetry");
+    out_line("  VictusControl.exe --info [--json]                 Show detected hardware");
+    out_line("  VictusControl.exe --autostart <on|off>            Toggle startup Run key");
+    out_line("  VictusControl.exe --lang <auto|fr|en>             Set UI language");
+    out_line("  VictusControl.exe --check-update [--json]         Check GitHub latest release");
+    out_line("  VictusControl.exe --version                       Print version");
+    out_line("  VictusControl.exe --help                          Show this help");
+}
+
+/// Splits `--flag=value` into `["--flag", "value"]` for uniform CLI parsing.
+fn normalize_args(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for arg in raw {
+        if arg.starts_with("--") {
+            if let Some((k, v)) = arg.split_once('=') {
+                out.push(k.to_string());
+                out.push(v.to_string());
+                continue;
+            }
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 pub fn has_minimized_flag(args: &[String]) -> bool {
     args.iter().any(|a| a == "--minimized" || a == "-m")
 }
 
+pub fn has_wait_mutex_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--wait-mutex")
+}
+
 pub fn parse_initial_tab(args: &[String]) -> InitialTab {
-    if let Some(pos) = args.iter().position(|a| a == "--tab") {
-        if let Some(val) = args.get(pos + 1) {
+    let norm = normalize_args(args);
+    if let Some(pos) = norm.iter().position(|a| a == "--tab") {
+        if let Some(val) = norm.get(pos + 1) {
             return match val.trim().to_ascii_lowercase().as_str() {
                 "fans" | "fan" | "ventilateurs" => InitialTab::Fans,
                 "system" | "systeme" | "sys" => InitialTab::System,
@@ -126,12 +163,17 @@ pub fn parse_initial_tab(args: &[String]) -> InitialTab {
     InitialTab::Control
 }
 
-pub fn handle_cli(args: &[String]) -> Option<i32> {
-    if args.is_empty() {
+fn is_gui_only_flag(a: &str) -> bool {
+    matches!(a, "--minimized" | "-m" | "--tab" | "--wait-mutex")
+}
+
+pub fn handle_cli(raw_args: &[String]) -> Option<i32> {
+    if raw_args.is_empty() {
         return None;
     }
+    let args = normalize_args(raw_args);
 
-    let wants_cli = args.iter().any(|a| {
+    let has_action_flag = args.iter().any(|a| {
         matches!(
             a.as_str(),
             "--mode"
@@ -155,7 +197,23 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
                 | "--json"
         )
     });
-    if !wants_cli {
+
+    if !has_action_flag {
+        // Check for unrecognized `--unknown` flag rather than silently launching GUI.
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            if a == "--tab" {
+                i += 2;
+                continue;
+            }
+            if !is_gui_only_flag(a) && a.starts_with('-') {
+                attach_parent_console_if_needed();
+                err_line(&format!("Unknown option '{a}'. Run with --help for usage."));
+                return Some(2);
+            }
+            i += 1;
+        }
         return None;
     }
 
@@ -164,85 +222,88 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
-        let _ = std::io::stdout().flush();
         return Some(0);
     }
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("VictusControl {}", env!("CARGO_PKG_VERSION"));
-        let _ = std::io::stdout().flush();
+        out_line(&format!("VictusControl {}", env!("CARGO_PKG_VERSION")));
         return Some(0);
     }
 
     if args.iter().any(|a| a == "--probe-wmi") {
         let report = probe_wmi_report();
         if wants_json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            out_line(&serde_json::to_string_pretty(&report).unwrap_or_else(|e| {
+                serde_json::json!({ "error": e.to_string() }).to_string()
+            }));
         } else {
-            println!("VictusControl v{} — Read-Only HP WMI Probe", report.version);
-            println!("Elevated        : {}", report.elevated);
-            println!("Model           : {} ({})", report.model, report.manufacturer);
-            println!("Board / BIOS    : {} / {}", report.board_id, report.bios_version);
-            println!("CPU             : {}", report.cpu_name);
-            println!("WMI status      : {:?}", report.wmi_status);
-            println!("HP_BIOSEvent    : {}", report.hp_bios_event_schema);
+            out_line(&format!(
+                "VictusControl v{} — Read-Only HP WMI Probe",
+                report.version
+            ));
+            out_line(&format!("Elevated        : {}", report.elevated));
+            out_line(&format!(
+                "Model           : {} ({})",
+                report.model, report.manufacturer
+            ));
+            out_line(&format!(
+                "Board / BIOS    : {} / {}",
+                report.board_id, report.bios_version
+            ));
+            out_line(&format!("CPU             : {}", report.cpu_name));
+            out_line(&format!("WMI status      : {:?}", report.wmi_status));
+            out_line(&format!("HP_BIOSEvent    : {}", report.hp_bios_event_schema));
             for c in [
                 &report.cmd_0x2d_victus_s_rpm,
                 &report.cmd_0x2f_fan_table,
                 &report.cmd_0x11_legacy_fan,
             ] {
-                println!(
+                out_line(&format!(
                     "Cmd {:<12}: ok={} rc={:?} hex={} err={}",
                     c.command,
                     c.ok,
                     c.return_code,
                     c.raw_hex.as_deref().unwrap_or("—"),
                     c.error.as_deref().unwrap_or("—")
-                );
+                ));
             }
-            println!(
+            out_line(&format!(
                 "ACPI temp       : {} {}",
                 report
                     .acpi_temp_c
                     .map(|v| format!("{v:.1} °C"))
                     .unwrap_or_else(|| "—".into()),
                 report.acpi_temp_error.as_deref().unwrap_or("")
-            );
+            ));
         }
-        let _ = std::io::stdout().flush();
         return Some(0);
     }
 
     if args.iter().any(|a| a == "--gpu-procs") {
         let report = inspect_gpu_processes();
         if wants_json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            out_line(&serde_json::to_string_pretty(&report).unwrap_or_else(|e| {
+                serde_json::json!({ "error": e.to_string() }).to_string()
+            }));
         } else {
             match report {
-                GpuWakeReport::SleepingD3 => println!("GPU: Sleeping (D3) — 0 active processes"),
-                GpuWakeReport::Unavailable => println!("GPU: Unavailable"),
+                GpuWakeReport::SleepingD3 => out_line("GPU: Sleeping (D3) — 0 active processes"),
+                GpuWakeReport::Unavailable => out_line("GPU: Unavailable"),
                 GpuWakeReport::Active { processes } => {
                     if processes.is_empty() {
-                        println!("GPU: Active (D0) — no reported processes");
+                        out_line("GPU: Active (D0) — no reported processes");
                     } else {
                         for p in processes {
                             let mem = p
                                 .mem_mb
                                 .map(|m| format!("{m} MiB"))
                                 .unwrap_or_else(|| "—".into());
-                            println!("  PID {:<6} {:<30} {mem}", p.pid, p.name);
+                            out_line(&format!("  PID {:<6} {:<30} {mem}", p.pid, p.name));
                         }
                     }
                 }
             }
         }
-        let _ = std::io::stdout().flush();
         return Some(0);
     }
 
@@ -261,39 +322,43 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
             },
         };
         if wants_json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            out_line(&serde_json::to_string_pretty(&report).unwrap_or_else(|e| {
+                serde_json::json!({ "error": e.to_string() }).to_string()
+            }));
         } else {
-            println!("RyzenAdj installed : {}", report.installed);
-            println!("Path               : {}", report.path.as_deref().unwrap_or("—"));
-            println!("Enabled in config  : {}", report.enabled);
-            println!("Elevated           : {}", report.elevated);
-            println!("Presets (mW)       : quiet={:?} balanced={:?} perf={:?}",
-                report.presets_mw.quiet, report.presets_mw.balanced, report.presets_mw.perf);
+            out_line(&format!("RyzenAdj installed : {}", report.installed));
+            out_line(&format!(
+                "Path               : {}",
+                report.path.as_deref().unwrap_or("—")
+            ));
+            out_line(&format!("Enabled in config  : {}", report.enabled));
+            out_line(&format!("Elevated           : {}", report.elevated));
+            out_line(&format!(
+                "Presets (mW)       : quiet={:?} balanced={:?} perf={:?}",
+                report.presets_mw.quiet, report.presets_mw.balanced, report.presets_mw.perf
+            ));
         }
-        let _ = std::io::stdout().flush();
         return Some(0);
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--omen-key") {
         let Some(raw) = args.get(pos + 1) else {
-            eprintln!("Usage: --omen-key off | toggle | mode | hz");
+            err_line("Usage: --omen-key off | toggle | mode | hz");
             return Some(2);
         };
         let Some(action) = OmenKeyAction::from_str_loose(raw) else {
-            eprintln!("Invalid OMEN key action '{raw}' (expected: off, toggle, mode, hz)");
+            err_line(&format!(
+                "Invalid OMEN key action '{raw}' (expected: off, toggle, mode, hz)"
+            ));
             return Some(2);
         };
         let mut cfg = AppConfig::load();
         cfg.omen_key_action = action;
         if let Err(e) = cfg.save() {
-            eprintln!("{e}");
+            err_line(&e);
             return Some(1);
         }
-        println!("OMEN key action: {}", action.as_id());
-        let _ = std::io::stdout().flush();
+        out_line(&format!("OMEN key action: {}", action.as_id()));
         return Some(0);
     }
 
@@ -301,23 +366,21 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
         match check_latest_release() {
             Ok(info) => {
                 if wants_json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&info).unwrap_or_default()
-                    );
+                    out_line(&serde_json::to_string_pretty(&info).unwrap_or_else(|e| {
+                        serde_json::json!({ "error": e.to_string() }).to_string()
+                    }));
                 } else if info.has_update {
-                    println!(
+                    out_line(&format!(
                         "Update available: v{} -> v{} ({})",
                         info.current_version, info.latest_version, info.release_url
-                    );
+                    ));
                 } else {
-                    println!("Up to date (v{})", info.current_version);
+                    out_line(&format!("Up to date (v{})", info.current_version));
                 }
-                let _ = std::io::stdout().flush();
                 return Some(0);
             }
             Err(e) => {
-                eprintln!("Update check failed: {e}");
+                err_line(&format!("Update check failed: {e}"));
                 return Some(1);
             }
         }
@@ -339,50 +402,51 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
             max_safe_fan_pct: crate::fan_curve::MAX_SAFE_FAN_PCT,
         };
         if wants_json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            out_line(&serde_json::to_string_pretty(&report).unwrap_or_else(|e| {
+                serde_json::json!({ "error": e.to_string() }).to_string()
+            }));
         } else {
-            println!("Elevated        : {}", report.elevated);
-            println!("HP WMI status   : {:?}", report.wmi_status);
-            println!(
+            out_line(&format!("Elevated        : {}", report.elevated));
+            out_line(&format!("HP WMI status   : {:?}", report.wmi_status));
+            out_line(&format!(
                 "Fan CPU / GPU   : {} / {} RPM",
                 fan_cpu_rpm.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
                 fan_gpu_rpm.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-            );
-            println!(
+            ));
+            out_line(&format!(
                 "CPU temp (WMI)  : {} °C",
-                cpu_temp_c.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into())
-            );
-            println!(
+                cpu_temp_c
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "—".into())
+            ));
+            out_line(&format!(
                 "Custom curve    : {} (hard cap {}%)",
                 if report.curve_enabled { "on" } else { "off" },
                 report.max_safe_fan_pct
-            );
+            ));
         }
-        let _ = std::io::stdout().flush();
         return Some(0);
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--fan-policy") {
         let Some(raw) = args.get(pos + 1) else {
-            eprintln!("Usage: --fan-policy cool | auto | perf");
+            err_line("Usage: --fan-policy cool | auto | perf");
             return Some(2);
         };
         let Some(policy) = ThermalPolicy::from_str_loose(raw) else {
-            eprintln!("Invalid fan policy '{raw}' (expected: cool, auto, perf)");
+            err_line(&format!(
+                "Invalid fan policy '{raw}' (expected: cool, auto, perf)"
+            ));
             return Some(2);
         };
         let wmi = HpWmiClient::probe();
         match wmi.set_thermal_policy(policy) {
             Ok(()) => {
-                println!("Thermal policy: {:?}", policy);
-                let _ = std::io::stdout().flush();
+                out_line(&format!("Thermal policy: {policy:?}"));
                 return Some(0);
             }
             Err(e) => {
-                eprintln!("{e}");
+                err_line(&e);
                 return Some(1);
             }
         }
@@ -390,66 +454,65 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
 
     if let Some(pos) = args.iter().position(|a| a == "--fan-curve") {
         let Some(raw) = args.get(pos + 1) else {
-            eprintln!("Usage: --fan-curve on | off");
+            err_line("Usage: --fan-curve on | off");
             return Some(2);
         };
         let enabled = match raw.to_ascii_lowercase().as_str() {
-            "on" | "true" | "1" => true,
-            "off" | "false" | "0" => false,
+            "on" | "true" | "1" | "oui" => true,
+            "off" | "false" | "0" | "non" => false,
             _ => {
-                eprintln!("Invalid value '{raw}' (expected: on | off)");
+                err_line(&format!("Invalid value '{raw}' (expected: on | off)"));
                 return Some(2);
             }
         };
         let mut cfg = AppConfig::load();
         cfg.fan_curve.enabled = enabled;
         if let Err(e) = cfg.save() {
-            eprintln!("{e}");
+            err_line(&e);
             return Some(1);
         }
-        println!("Fan curve: {}", if enabled { "on" } else { "off" });
-        let _ = std::io::stdout().flush();
+        out_line(&format!("Fan curve: {}", if enabled { "on" } else { "off" }));
         return Some(0);
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--lang") {
         let Some(raw) = args.get(pos + 1) else {
-            eprintln!("Usage: --lang auto | fr | en");
+            err_line("Usage: --lang auto | fr | en");
             return Some(2);
         };
         let normalized = raw.trim().to_ascii_lowercase();
         if !matches!(normalized.as_str(), "auto" | "fr" | "en") {
-            eprintln!("Invalid language '{raw}' (expected: auto, fr, en)");
+            err_line(&format!(
+                "Invalid language '{raw}' (expected: auto, fr, en)"
+            ));
             return Some(2);
         }
         let mut cfg = AppConfig::load();
         cfg.language = normalized.clone();
         if let Err(e) = cfg.save() {
-            eprintln!("{e}");
+            err_line(&e);
             return Some(1);
         }
-        println!("Language: {normalized}");
-        let _ = std::io::stdout().flush();
+        out_line(&format!("Language: {normalized}"));
         return Some(0);
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--refresh") {
         let Some(raw) = args.get(pos + 1) else {
-            eprintln!("Usage: --refresh <hz>");
+            err_line("Usage: --refresh <hz>");
             return Some(2);
         };
         let Ok(hz) = raw.parse::<u32>() else {
-            eprintln!("Invalid refresh rate '{raw}'");
+            err_line(&format!("Invalid refresh rate '{raw}'"));
             return Some(2);
         };
         match set_refresh_hz(hz) {
             Ok(()) => {
-                println!("Refresh rate: {hz} Hz");
-                let _ = std::io::stdout().flush();
+                out_line(&format!("Refresh rate: {hz} Hz"));
                 return Some(0);
             }
             Err(e) => {
-                eprintln!("{e}");
+                err_line(&e);
                 return Some(1);
             }
         }
@@ -457,31 +520,35 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
 
     if let Some(pos) = args.iter().position(|a| a == "--mode") {
         let Some(raw) = args.get(pos + 1) else {
-            eprintln!("Usage: --mode quiet | balanced | perf");
+            err_line("Usage: --mode quiet | balanced | perf");
             return Some(2);
         };
         let Some(mode) = PowerMode::from_str_loose(raw) else {
-            eprintln!("Unknown mode '{raw}' (expected: quiet, balanced, perf)");
+            err_line(&format!(
+                "Unknown mode '{raw}' (expected: quiet, balanced, perf)"
+            ));
             return Some(2);
         };
         match apply_mode(mode) {
             Ok(msg) => {
                 if wants_json {
                     match read_power_state() {
-                        Ok(state) => println!(
-                            "{}",
-                            serde_json::to_string_pretty(&state).unwrap_or_default()
+                        Ok(state) => out_line(
+                            &serde_json::to_string_pretty(&state).unwrap_or_else(|e| {
+                                serde_json::json!({ "ok": true, "message": msg, "warn": e.to_string() }).to_string()
+                            }),
                         ),
-                        Err(e) => println!("{{\"ok\":true,\"message\":\"{msg}\",\"warn\":\"{e}\"}}"),
+                        Err(e) => out_line(
+                            &serde_json::json!({ "ok": true, "message": msg, "warn": e }).to_string(),
+                        ),
                     }
                 } else {
-                    println!("{msg}");
+                    out_line(&msg);
                 }
-                let _ = std::io::stdout().flush();
                 return Some(0);
             }
             Err(e) => {
-                eprintln!("{e}");
+                err_line(&e);
                 return Some(1);
             }
         }
@@ -489,33 +556,32 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
 
     if let Some(pos) = args.iter().position(|a| a == "--autostart") {
         let Some(raw) = args.get(pos + 1) else {
-            eprintln!("Usage: --autostart on | off");
+            err_line("Usage: --autostart on | off");
             return Some(2);
         };
         let enabled = match raw.to_ascii_lowercase().as_str() {
             "on" | "true" | "1" | "oui" => true,
             "off" | "false" | "0" | "non" => false,
             _ => {
-                eprintln!("Invalid value '{raw}' (expected: on | off)");
+                err_line(&format!("Invalid value '{raw}' (expected: on | off)"));
                 return Some(2);
             }
         };
         match set_autostart(enabled) {
             Ok(()) => {
                 let s = strings(Lang::resolve(&AppConfig::load().language));
-                println!(
+                out_line(&format!(
                     "Autostart: {}",
                     if enabled {
                         s.msg_autostart_on
                     } else {
                         s.msg_autostart_off
                     }
-                );
-                let _ = std::io::stdout().flush();
+                ));
                 return Some(0);
             }
             Err(e) => {
-                eprintln!("{e}");
+                err_line(&e);
                 return Some(1);
             }
         }
@@ -534,37 +600,40 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
                 refresh_hz,
                 supported_refresh_hz: supported,
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            out_line(&serde_json::to_string_pretty(&report).unwrap_or_else(|e| {
+                serde_json::json!({ "error": e.to_string() }).to_string()
+            }));
         } else {
-            println!("VictusControl v{}", env!("CARGO_PKG_VERSION"));
-            println!("Elevated  : {elevated}");
-            println!("Model     : {} ({})", hardware.model, hardware.manufacturer);
-            println!("Board     : {}", hardware.board_id);
-            println!("BIOS      : {} ({})", hardware.bios_version, hardware.bios_date);
-            println!("CPU       : {}", hardware.cpu_name);
-            println!(
+            out_line(&format!("VictusControl v{}", env!("CARGO_PKG_VERSION")));
+            out_line(&format!("Elevated  : {elevated}"));
+            out_line(&format!(
+                "Model     : {} ({})",
+                hardware.model, hardware.manufacturer
+            ));
+            out_line(&format!("Board     : {}", hardware.board_id));
+            out_line(&format!(
+                "BIOS      : {} ({})",
+                hardware.bios_version, hardware.bios_date
+            ));
+            out_line(&format!("CPU       : {}", hardware.cpu_name));
+            out_line(&format!(
                 "dGPU      : {}",
                 hardware.gpu_name.as_deref().unwrap_or("—")
-            );
-            println!(
+            ));
+            out_line(&format!(
                 "iGPU      : {}",
                 hardware.igpu_name.as_deref().unwrap_or("—")
-            );
-            println!("RAM       : {:.1} Go", hardware.ram_total_gb);
-            println!(
-                "Refresh   : {} Hz (supported: {:?})",
-                refresh_hz.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                supported
-            );
-            println!(
+            ));
+            out_line(&format!("RAM       : {:.1} GiB", hardware.ram_total_gb));
+            out_line(&format!(
+                "Refresh   : {} Hz (supported: {supported:?})",
+                refresh_hz.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+            ));
+            out_line(&format!(
                 "NVIDIA ID : {}",
                 hardware.nvidia_pci_instance.as_deref().unwrap_or("—")
-            );
+            ));
         }
-        let _ = std::io::stdout().flush();
         return Some(0);
     }
 
@@ -572,7 +641,7 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
         let power = match read_power_state() {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("{e}");
+                err_line(&e);
                 return Some(1);
             }
         };
@@ -598,41 +667,45 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
                 config_path: cfg_path,
                 telemetry,
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            out_line(&serde_json::to_string_pretty(&report).unwrap_or_else(|e| {
+                serde_json::json!({ "error": e.to_string() }).to_string()
+            }));
         } else {
             let s = strings(lang);
-            println!(
+            let boost_ac = power
+                .ac_boost_mode
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into());
+            let boost_dc = power
+                .dc_boost_mode
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into());
+            out_line(&format!(
                 "Mode            : {} ({})",
                 mode_label(power.detected_mode, lang),
                 power.detected_mode.as_id()
-            );
-            println!("Scheme GUID     : {}", power.active_scheme_guid);
-            println!("Elevated        : {elevated}");
-            println!(
+            ));
+            out_line(&format!("Scheme GUID     : {}", power.active_scheme_guid));
+            out_line(&format!("Elevated        : {elevated}"));
+            out_line(&format!(
                 "CPU max AC/DC   : {} % / {} %",
                 power.ac_max_cpu_pct, power.dc_max_cpu_pct
-            );
-            println!(
-                "Boost AC/DC     : {} / {}",
-                power.ac_boost_mode, power.dc_boost_mode
-            );
-            println!(
+            ));
+            out_line(&format!("Boost AC/DC     : {boost_ac} / {boost_dc}"));
+            out_line(&format!(
                 "Refresh         : {} Hz",
                 refresh_hz.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
-            );
-            println!(
+            ));
+            out_line(&format!(
                 "Autostart       : {}",
                 if autostart {
                     s.msg_autostart_on
                 } else {
                     s.msg_autostart_off
                 }
-            );
-            println!("Config          : {cfg_path}");
-            println!(
+            ));
+            out_line(&format!("Config          : {cfg_path}"));
+            out_line(&format!(
                 "CPU             : {} % | {} MHz | {} °C",
                 telemetry
                     .cpu_pct
@@ -646,8 +719,8 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
                     .cpu_temp_c
                     .map(|v| format!("{v:.0}"))
                     .unwrap_or_else(|| "—".into()),
-            );
-            println!(
+            ));
+            out_line(&format!(
                 "Fans CPU / GPU  : {} / {} RPM",
                 telemetry
                     .fan_cpu_rpm
@@ -657,20 +730,20 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
                     .fan_gpu_rpm
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "—".into()),
-            );
-            println!(
-                "RAM             : {:.1} / {:.1} Go",
+            ));
+            out_line(&format!(
+                "RAM             : {:.1} / {:.1} GiB",
                 telemetry.ram_used_gb, telemetry.ram_total_gb
-            );
+            ));
             match telemetry.gpu_state {
-                GpuState::SleepingD3 => println!("GPU             : {}", s.gpu_sleeping_d3),
+                GpuState::SleepingD3 => out_line(&format!("GPU             : {}", s.gpu_sleeping_d3)),
                 GpuState::Active {
                     temp_c,
                     power_w,
                     util_pct,
                     mem_used_mb,
                     mem_total_mb,
-                } => println!(
+                } => out_line(&format!(
                     "GPU             : {} °C | {} W | {} % | {}/{} MiB",
                     temp_c
                         .map(|v| format!("{v:.0}"))
@@ -687,14 +760,15 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
                     mem_total_mb
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "—".into()),
-                ),
-                GpuState::Unavailable => println!("GPU             : {}", s.gpu_unavailable),
+                )),
+                GpuState::Unavailable => out_line(&format!("GPU             : {}", s.gpu_unavailable)),
             }
-            println!("Safety          : {}", s.msg_safety_note);
+            out_line(&format!("Safety          : {}", s.msg_safety_note));
         }
-        let _ = std::io::stdout().flush();
         return Some(0);
     }
 
-    None
+    // Standalone `--json` with no action flag is invalid.
+    err_line("Flag --json requires an action flag (e.g. --status, --info, --probe-wmi).");
+    Some(2)
 }

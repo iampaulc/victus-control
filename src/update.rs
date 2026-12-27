@@ -4,14 +4,16 @@ use std::os::windows::ffi::OsStrExt;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-    WINHTTP_FLAG_SECURE,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const GITHUB_HOST: &str = "api.github.com";
 const RELEASE_PATH: &str = "/repos/iampaulc/victus-control/releases/latest";
+const ALLOWED_URL_PREFIX: &str = "https://github.com/iampaulc/victus-control/";
 const DEFAULT_RELEASE_URL: &str = "https://github.com/iampaulc/victus-control/releases/latest";
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,14 +35,28 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Parses a semver-ish string (`"v0.3.1"` or `"0.3.1"`) into `(major, minor, patch)`.
+/// Strict allowlist for external release URLs opened via `ShellExecuteW`.
+pub fn is_allowed_release_url(url: &str) -> bool {
+    url.starts_with(ALLOWED_URL_PREFIX)
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Parses a strict semver string (`"v0.5.1"` or `"0.5.1"` or `"0.5.1-beta.1"`)
+/// into `(major, minor, patch)`. Strips at most one leading `'v'`/`'V'`.
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?;
+    let trimmed = raw.trim();
+    let no_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = no_v.split(['-', '+']).next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor, patch))
 }
 
@@ -63,7 +79,7 @@ impl Drop for WinHttpHandle {
 }
 
 /// On-demand check against GitHub Releases API via native WinHTTP (zero background polling,
-/// zero curl/PowerShell/reqwest bloat).
+/// strict HTTP 200 check, pinned timeouts, pinned GitHub repo URL allowlist).
 pub fn check_latest_release() -> Result<UpdateInfo, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let user_agent = to_wide_null(&format!("VictusControl/{current_version}"));
@@ -83,6 +99,9 @@ pub fn check_latest_release() -> Result<UpdateInfo, String> {
         return Err("WinHttpOpen failed".to_string());
     }
     let _session = WinHttpHandle(session);
+    unsafe {
+        let _ = WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000);
+    }
 
     let connect = unsafe { WinHttpConnect(session, PCWSTR(host.as_ptr()), 443, 0) };
     if connect.is_null() {
@@ -116,6 +135,23 @@ pub fn check_latest_release() -> Result<UpdateInfo, String> {
     }
     if unsafe { WinHttpReceiveResponse(request, std::ptr::null_mut()) }.is_err() {
         return Err("No response from GitHub".to_string());
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    let hdr_ok = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            None,
+            Some(&mut status_code as *mut _ as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+    }
+    .is_ok();
+    if !hdr_ok || status_code != 200 {
+        return Err(format!("GitHub HTTP {status_code}"));
     }
 
     let mut body = Vec::with_capacity(2048);
@@ -153,9 +189,15 @@ pub fn check_latest_release() -> Result<UpdateInfo, String> {
 
     let release: GithubRelease =
         serde_json::from_slice(&body).map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
-    let latest_version = release.tag_name.trim_start_matches(['v', 'V']).to_string();
+    let latest_version = release
+        .tag_name
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| release.tag_name.trim().strip_prefix('V'))
+        .unwrap_or(release.tag_name.trim())
+        .to_string();
     let has_update = is_newer_version(&release.tag_name, &current_version);
-    let release_url = if release.html_url.starts_with("https://") {
+    let release_url = if is_allowed_release_url(&release.html_url) {
         release.html_url
     } else {
         DEFAULT_RELEASE_URL.to_string()
@@ -169,10 +211,10 @@ pub fn check_latest_release() -> Result<UpdateInfo, String> {
     })
 }
 
-/// Opens a validated HTTPS URL in the user's default browser via `ShellExecuteW`.
+/// Opens a strictly allowlisted GitHub release URL in the user's default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err("Refused non-HTTPS URL".to_string());
+    if !is_allowed_release_url(url) {
+        return Err("Refused disallowed URL".to_string());
     }
     let wide_url = to_wide_null(url);
     let res = unsafe {
@@ -198,12 +240,29 @@ mod tests {
 
     #[test]
     fn semver_parsing_and_comparison() {
-        assert_eq!(parse_semver("v0.3.0"), Some((0, 3, 0)));
+        assert_eq!(parse_semver("v0.5.1"), Some((0, 5, 1)));
         assert_eq!(parse_semver("1.2.4-beta.1"), Some((1, 2, 4)));
+        assert_eq!(parse_semver("vv1.0.0"), None);
+        assert_eq!(parse_semver("1.2"), None);
+        assert_eq!(parse_semver("1.2.3.4"), None);
         assert_eq!(parse_semver("invalid"), None);
-        assert!(is_newer_version("v0.3.1", "0.3.0"));
+        assert!(is_newer_version("v0.10.0", "0.5.1"));
         assert!(is_newer_version("1.0.0", "0.9.9"));
-        assert!(!is_newer_version("v0.3.0", "0.3.0"));
-        assert!(!is_newer_version("v0.2.9", "0.3.0"));
+        assert!(!is_newer_version("v0.5.1", "0.5.1"));
+        assert!(!is_newer_version("v0.5.0", "0.5.1"));
+    }
+
+    #[test]
+    fn url_allowlist_pins_repo_and_rejects_injection() {
+        assert!(is_allowed_release_url(
+            "https://github.com/iampaulc/victus-control/releases/tag/v0.5.1"
+        ));
+        assert!(!is_allowed_release_url("https://evil.example.com/release"));
+        assert!(!is_allowed_release_url(
+            "https://github.com/iampaulc/victus-control/releases\nopen"
+        ));
+        assert!(!is_allowed_release_url(
+            "http://github.com/iampaulc/victus-control/releases/latest"
+        ));
     }
 }

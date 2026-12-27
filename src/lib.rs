@@ -17,12 +17,13 @@ pub mod update;
 pub use autostart::{
     is_admin_autostart_enabled, is_autostart_enabled, set_admin_autostart, set_autostart,
 };
-pub use cli::InitialTab;
+pub use cli::{has_wait_mutex_flag, InitialTab};
 pub use config::AppConfig;
 pub use display::{current_refresh_hz, set_refresh_hz, supported_refresh_hz};
 pub use fan_curve::{
-    evaluate_curve, sanitize_points, should_handoff_to_auto, FanCurveConfig, FanCurvePoint,
-    EMERGENCY_AUTO_TEMP_C, MAX_SAFE_FAN_PCT,
+    evaluate_curve, evaluate_curve_sanitized, sanitize_hysteresis, sanitize_points,
+    should_handoff_to_auto, update_emergency_latch, FanCurveConfig, FanCurvePoint,
+    EMERGENCY_AUTO_TEMP_C, EMERGENCY_RECOVERY_TEMP_C, MAX_HYSTERESIS_C, MAX_SAFE_FAN_PCT,
 };
 pub use gpu_wake::{inspect_gpu_processes, GpuProcessInfo, GpuWakeReport};
 pub use hardware::{detect_hardware, read_power_status, HardwareInfo, PowerSource, PowerStatusInfo};
@@ -31,11 +32,15 @@ pub use hp_wmi::{
     HpWmiStatus, ThermalPolicy, WmiCmdProbe, WmiProbeReport, KEEPALIVE_INTERVAL_SECS,
 };
 pub use i18n::{strings, Lang, Strings};
-pub use omen_key::{install_hook, is_hook_installed, is_omen_scancode, uninstall_hook, OmenKeyAction};
-pub use power::{
-    apply_mode, detect_current_mode, handle_power_source_change, mode_hint, mode_label,
-    read_power_state, PowerMode, PowerState,
+pub use omen_key::{
+    install_hook, is_hook_installed, is_omen_scancode, set_hp_gate, uninstall_hook, OmenKeyAction,
 };
-pub use ryzen::{apply_apu_limits, detect_ryzenadj, preset_mw};
-pub use telemetry::{is_dgpu_sleeping_d3, GpuState, TelemetrySampler, TelemetrySnapshot};
-pub use update::{check_latest_release, open_url, UpdateInfo};
+pub use power::{
+    apply_mode, apply_mode_core, detect_current_mode, handle_power_source_change, mode_hint,
+    mode_label, read_power_state, thermal_policy_for_mode, PowerMode, PowerState,
+};
+pub use ryzen::{apply_apu_limits, detect_ryzenadj, is_amd_ryzen_cpu, preset_mw};
+pub use telemetry::{
+    is_dgpu_sleeping_d3, parse_cm_power_data, GpuState, TelemetrySampler, TelemetrySnapshot,
+};
+pub use update::{check_latest_release, is_allowed_release_url, open_url, UpdateInfo};

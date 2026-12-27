@@ -1,8 +1,10 @@
 [package]
 name = "victus-control"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
-description = "Contrôle minimaliste et sûr pour PC portables HP Victus / Omen (et Windows)"
+license = "MIT"
+repository = "https://github.com/iampaulc/victus-control"
+description = "Lightweight safe power, display & fan utility for HP Victus / Omen laptops"
 
 [lib]
 name = "victus_control"

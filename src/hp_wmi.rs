@@ -40,12 +40,11 @@ const CMD_VICTUS_S_FAN_SPEED_GET: u32 = 0x2D;
 const CMD_VICTUS_S_FAN_SPEED_SET: u32 = 0x2E;
 const CMD_VICTUS_S_GET_FAN_TABLE: u32 = 0x2F;
 
-/// Safe default maximum fan level when fan table metadata is unavailable.
-const DEFAULT_MAX_FAN_LEVEL: u8 = 55;
-
 /// HP Victus BIOS reverts manual `0x2E` targets to Auto after ~120 s.
 /// Refresh safely every 45 s while a custom fan curve is actively enabled.
 pub const KEEPALIVE_INTERVAL_SECS: u64 = 45;
+const KEEPALIVE_FAIL_BACKOFF_SECS: u64 = 20;
+const KEEPALIVE_MAX_FAILS: u32 = 3;
 
 const RPC_C_AUTHN_WINNT: u32 = 10;
 const RPC_C_AUTHZ_NONE: u32 = 0;
@@ -94,7 +93,6 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Checks whether the current process runs with elevated administrator privileges.
 pub fn is_elevated() -> bool {
     unsafe {
         let mut token = windows::Win32::Foundation::HANDLE::default();
@@ -116,11 +114,11 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// Relaunches VictusControl elevated via UAC on explicit user request (`--tab fans`).
+/// Relaunches VictusControl elevated via UAC on explicit user request (`--tab fans --wait-mutex`).
 pub fn relaunch_as_admin() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Executable path error: {e}"))?;
     let wide_exe = to_wide_null(&exe.to_string_lossy());
-    let wide_args = to_wide_null("--tab fans");
+    let wide_args = to_wide_null("--tab fans --wait-mutex");
     let res = unsafe {
         ShellExecuteW(
             None,
@@ -136,6 +134,11 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     } else {
         Err("Elevation cancelled or denied".to_string())
     }
+}
+
+/// Encodes the HP BIOS `0x1A` performance/thermal policy payload: `[0xFF, policy, by_bios, 0x00]`.
+pub const fn encode_thermal_policy_payload(policy: ThermalPolicy, by_bios: bool) -> [u8; 4] {
+    [0xFF, policy.code(), if by_bios { 1 } else { 0 }, 0x00]
 }
 
 /// Converts ACPI tenths-of-Kelvin reading to °C with sanity clamping.
@@ -156,6 +159,44 @@ pub fn decode_victus_s_fan_rpms(data: &[u8]) -> (Option<u16>, Option<u16>) {
     (cpu_opt, gpu_opt)
 }
 
+/// Decodes legacy HP `0x11` fan query response (big-endian u16 RPM at bytes `[2..4]`).
+pub fn decode_legacy_fan_rpm(data: &[u8]) -> Option<u16> {
+    if data.len() < 4 {
+        return None;
+    }
+    let rpm = u16::from_be_bytes([data[2], data[3]]);
+    (rpm <= 7500).then_some(rpm)
+}
+
+/// Decodes HP Victus S `0x2F` fan table: skips the 2-byte header (`num_fans`, `unknown`)
+/// and scans 3-byte entries `(cpu_rpm_hundreds, gpu_rpm_hundreds, noise_db)`.
+pub fn decode_fan_table_max_levels(data: &[u8]) -> Option<(u8, u8)> {
+    if data.len() < 5 {
+        return None;
+    }
+    let entries = &data[2..];
+    let mut cpu_max: u8 = 0;
+    let mut gpu_max: u8 = 0;
+    for chunk in entries.as_chunks::<3>().0 {
+        let c = chunk[0];
+        let g = chunk[1];
+        if c == 0 && g == 0 {
+            continue;
+        }
+        if c <= 100 {
+            cpu_max = cpu_max.max(c);
+        }
+        if g <= 100 {
+            gpu_max = gpu_max.max(g);
+        }
+    }
+    if (20..=100).contains(&cpu_max) && (20..=100).contains(&gpu_max) {
+        Some((cpu_max, gpu_max))
+    } else {
+        None
+    }
+}
+
 /// Encodes safe fan levels from `%` strictly capped to `MAX_SAFE_FAN_PCT` (80%).
 pub fn encode_safe_fan_levels(
     cpu_pct: u8,
@@ -174,8 +215,6 @@ struct ComGuard(bool);
 impl ComGuard {
     fn init() -> Self {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        // S_OK (0) or S_FALSE (1) means we should call CoUninitialize;
-        // RPC_E_CHANGED_MODE (0x80010106) means COM is already initialized as STA on this thread.
         Self(hr.is_ok())
     }
 }
@@ -241,17 +280,26 @@ fn variant_to_wbem_obj(v: &VARIANT) -> Option<IWbemClassObject> {
     unk.cast::<IWbemClassObject>().ok()
 }
 
-fn connect_root_wmi() -> Result<(ComGuard, IWbemServices), String> {
+// CRITICAL DROP ORDER: `IWbemServices` is returned FIRST so Rust drops it
+// BEFORE `ComGuard` runs `CoUninitialize()`.
+fn connect_root_wmi() -> Result<(IWbemServices, ComGuard), String> {
     let com = ComGuard::init();
     unsafe {
-        let locator: IWbemLocator =
-            CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("WbemLocator failed: {e}"))?;
+        let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("WbemLocator failed: {e}"))?;
         let ns = BSTR::from("ROOT\\WMI");
         let services = locator
-            .ConnectServer(&ns, &BSTR::default(), &BSTR::default(), &BSTR::default(), 0, &BSTR::default(), None)
+            .ConnectServer(
+                &ns,
+                &BSTR::default(),
+                &BSTR::default(),
+                &BSTR::default(),
+                0,
+                &BSTR::default(),
+                None,
+            )
             .map_err(|e| format!("ConnectServer ROOT\\WMI failed: {e}"))?;
-        let _ = CoSetProxyBlanket(
+        CoSetProxyBlanket(
             &services,
             RPC_C_AUTHN_WINNT,
             RPC_C_AUTHZ_NONE,
@@ -260,8 +308,9 @@ fn connect_root_wmi() -> Result<(ComGuard, IWbemServices), String> {
             RPC_C_IMP_LEVEL_IMPERSONATE,
             None,
             EOAC_NONE,
-        );
-        Ok((com, services))
+        )
+        .map_err(|e| format!("CoSetProxyBlanket failed: {e}"))?;
+        Ok((services, com))
     }
 }
 
@@ -269,14 +318,21 @@ fn get_hpqb_instance_path(services: &IWbemServices) -> Result<BSTR, String> {
     unsafe {
         let cls = BSTR::from("hpqBIntM");
         let enumerator = services
-            .CreateInstanceEnum(&cls, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None)
+            .CreateInstanceEnum(
+                &cls,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
             .map_err(|e| format!("hpqBIntM enum failed: {e}"))?;
         let mut objs: [Option<IWbemClassObject>; 1] = [None];
         let mut returned: u32 = 0;
-        let _ = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+        let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+        if hr.is_err() || returned == 0 {
+            return Err("hpqBIntM instance not found".to_string());
+        }
         let obj = objs[0]
             .as_ref()
-            .ok_or_else(|| "hpqBIntM instance not found".to_string())?;
+            .ok_or_else(|| "hpqBIntM instance null".to_string())?;
         let mut path_var = VARIANT::default();
         obj.Get(w!("__PATH"), 0, &mut path_var, None, None)
             .map_err(|e| format!("hpqBIntM __PATH missing: {e}"))?;
@@ -286,17 +342,20 @@ fn get_hpqb_instance_path(services: &IWbemServices) -> Result<BSTR, String> {
 
 /// Safe HP BIOS WMI client (`root\WMI:hpqBIntM`).
 /// Probes once lazily when elevated. NEVER invokes `0x27` (100% fan) or raw EC writes.
-/// Restores automatic BIOS fan control on `Drop` if manual curve was applied.
+/// CRITICAL: `_com` MUST remain the LAST field so `services` releases BEFORE `CoUninitialize()`.
 pub struct HpWmiClient {
     status: HpWmiStatus,
-    _com: Option<ComGuard>,
     services: Option<IWbemServices>,
     instance_path: Option<BSTR>,
     use_victus_s_rpm: bool,
-    cpu_max_lvl: u8,
-    gpu_max_lvl: u8,
+    cpu_max_lvl: Option<u8>,
+    gpu_max_lvl: Option<u8>,
+    last_policy: Cell<ThermalPolicy>,
     manual_active: Cell<bool>,
     last_keepalive: Cell<Option<Instant>>,
+    keepalive_fails: Cell<u32>,
+    keepalive_backoff_until: Cell<Option<Instant>>,
+    _com: Option<ComGuard>,
 }
 
 impl HpWmiClient {
@@ -307,14 +366,17 @@ impl HpWmiClient {
     fn with_status(status: HpWmiStatus, com: Option<ComGuard>) -> Self {
         Self {
             status,
-            _com: com,
             services: None,
             instance_path: None,
             use_victus_s_rpm: false,
-            cpu_max_lvl: DEFAULT_MAX_FAN_LEVEL,
-            gpu_max_lvl: DEFAULT_MAX_FAN_LEVEL,
+            cpu_max_lvl: None,
+            gpu_max_lvl: None,
+            last_policy: Cell::new(ThermalPolicy::Auto),
             manual_active: Cell::new(false),
             last_keepalive: Cell::new(None),
+            keepalive_fails: Cell::new(0),
+            keepalive_backoff_until: Cell::new(None),
+            _com: com,
         }
     }
 
@@ -324,48 +386,60 @@ impl HpWmiClient {
             return Self::not_elevated();
         }
 
-        let Ok((com, services)) = connect_root_wmi() else {
+        let Ok((services, com)) = connect_root_wmi() else {
             return Self::with_status(HpWmiStatus::Unsupported, None);
         };
 
         let Ok(instance_path) = get_hpqb_instance_path(&services) else {
+            drop(services);
             return Self::with_status(HpWmiStatus::Unsupported, Some(com));
         };
 
         let mut client = Self {
             status: HpWmiStatus::Unsupported,
-            _com: Some(com),
             services: Some(services),
             instance_path: Some(instance_path),
             use_victus_s_rpm: false,
-            cpu_max_lvl: DEFAULT_MAX_FAN_LEVEL,
-            gpu_max_lvl: DEFAULT_MAX_FAN_LEVEL,
+            cpu_max_lvl: None,
+            gpu_max_lvl: None,
+            last_policy: Cell::new(ThermalPolicy::Auto),
             manual_active: Cell::new(false),
             last_keepalive: Cell::new(None),
+            keepalive_fails: Cell::new(0),
+            keepalive_backoff_until: Cell::new(None),
+            _com: Some(com),
         };
 
         let mut has_rpm = false;
-        if let Ok((0, _)) = client.bios_call_128(CMD_VICTUS_S_FAN_SPEED_GET, &[]) {
+        let zero4 = [0u8; 4];
+        if let Ok((0, _)) = client.bios_call_128(CMD_VICTUS_S_FAN_SPEED_GET, &zero4) {
             client.use_victus_s_rpm = true;
             has_rpm = true;
-        } else if let Ok((0, _)) = client.bios_call_128(CMD_FAN_SPEED_GET_LEGACY, &[]) {
+        } else if let Ok((0, _)) = client.bios_call_128(CMD_FAN_SPEED_GET_LEGACY, &zero4) {
             has_rpm = true;
         }
 
         let mut has_table = false;
-        if let Ok((0, tbl)) = client.bios_call_128(CMD_VICTUS_S_GET_FAN_TABLE, &[]) {
+        if let Ok((0, tbl)) = client.bios_call_128(CMD_VICTUS_S_GET_FAN_TABLE, &zero4) {
             if let Some((c_max, g_max)) = decode_fan_table_max_levels(&tbl) {
-                client.cpu_max_lvl = c_max;
-                client.gpu_max_lvl = g_max;
+                client.cpu_max_lvl = Some(c_max);
+                client.gpu_max_lvl = Some(g_max);
                 has_table = true;
             }
         }
 
-        client.status = HpWmiStatus::Ready {
-            has_rpm,
-            has_table,
-            has_thermal_policy: true,
-            has_fan_control: has_rpm || has_table,
+        let has_thermal_policy = client.use_victus_s_rpm || has_table;
+        let has_fan_control = client.use_victus_s_rpm && has_table;
+
+        client.status = if has_rpm || has_table {
+            HpWmiStatus::Ready {
+                has_rpm,
+                has_table,
+                has_thermal_policy,
+                has_fan_control,
+            }
+        } else {
+            HpWmiStatus::Unsupported
         };
         client
     }
@@ -387,7 +461,13 @@ impl HpWmiClient {
         unsafe {
             let mut data_in_cls: Option<IWbemClassObject> = None;
             services
-                .GetObject(&BSTR::from("hpqBDataIn"), Default::default(), None, Some(&mut data_in_cls), None)
+                .GetObject(
+                    &BSTR::from("hpqBDataIn"),
+                    Default::default(),
+                    None,
+                    Some(&mut data_in_cls),
+                    None,
+                )
                 .map_err(|e| format!("hpqBDataIn missing: {e}"))?;
             let data_in = data_in_cls
                 .ok_or_else(|| "hpqBDataIn null".to_string())?
@@ -422,7 +502,13 @@ impl HpWmiClient {
 
             let mut intm_cls: Option<IWbemClassObject> = None;
             services
-                .GetObject(&BSTR::from("hpqBIntM"), Default::default(), None, Some(&mut intm_cls), None)
+                .GetObject(
+                    &BSTR::from("hpqBIntM"),
+                    Default::default(),
+                    None,
+                    Some(&mut intm_cls),
+                    None,
+                )
                 .map_err(|e| format!("hpqBIntM class missing: {e}"))?;
             let intm_cls = intm_cls.ok_or_else(|| "hpqBIntM null".to_string())?;
 
@@ -485,19 +571,24 @@ impl HpWmiClient {
         if !matches!(self.status, HpWmiStatus::Ready { has_rpm: true, .. }) {
             return (None, None);
         }
-        let cmd = if self.use_victus_s_rpm {
-            CMD_VICTUS_S_FAN_SPEED_GET
+        if self.use_victus_s_rpm {
+            match self.bios_call_128(CMD_VICTUS_S_FAN_SPEED_GET, &[0u8; 4]) {
+                Ok((0, data)) => decode_victus_s_fan_rpms(&data),
+                _ => (None, None),
+            }
         } else {
-            CMD_FAN_SPEED_GET_LEGACY
-        };
-        match self.bios_call_128(cmd, &[]) {
-            Ok((0, data)) => decode_victus_s_fan_rpms(&data),
-            _ => (None, None),
+            let cpu = match self.bios_call_128(CMD_FAN_SPEED_GET_LEGACY, &[0, 0, 0, 0]) {
+                Ok((0, data)) => decode_legacy_fan_rpm(&data),
+                _ => None,
+            };
+            let gpu = match self.bios_call_128(CMD_FAN_SPEED_GET_LEGACY, &[1, 0, 0, 0]) {
+                Ok((0, data)) => decode_legacy_fan_rpm(&data),
+                _ => None,
+            };
+            (cpu, gpu)
         }
     }
 
-    /// Reads CPU thermal zone temperature from `root\WMI:MSAcpi_ThermalZoneTemperature`.
-    /// Returns `None` gracefully when unprivileged or outside sane bounds `15..=115 °C`.
     pub fn read_cpu_temp_wmi(&self) -> Option<f32> {
         let services = self.services.as_ref()?;
         unsafe {
@@ -540,29 +631,51 @@ impl HpWmiClient {
     }
 
     pub fn set_thermal_policy(&self, policy: ThermalPolicy) -> Result<(), String> {
-        if !matches!(self.status, HpWmiStatus::Ready { .. }) {
-            return Err("HP WMI unavailable or not elevated".to_string());
+        if !matches!(
+            self.status,
+            HpWmiStatus::Ready {
+                has_thermal_policy: true,
+                ..
+            }
+        ) {
+            return Err("HP WMI thermal policy unavailable or not elevated".to_string());
         }
-        let payload = [policy.code(), 0, 0, 0];
+        let payload = encode_thermal_policy_payload(policy, true);
         let (rc, _) = self.bios_call_128(CMD_SET_PERFORMANCE_MODE, &payload)?;
         if rc == 0 {
+            self.last_policy.set(policy);
             Ok(())
         } else {
             Err(format!("HP BIOS rejected thermal policy (code {rc})"))
         }
     }
 
-    /// Sets CPU and GPU fan levels safely (`0..=80%` HARD CEILING — NEVER 100%).
+    /// Sets CPU and GPU fan levels safely (`<= 80%` hard cap).
+    /// Refuses manual `0x2E` writes unless a verified `0x2F` fan table was parsed.
+    /// Treats `(0, 0)` as `restore_auto_fans()` (never sends raw `0x2E [0, 0]`!).
     pub fn set_fan_levels_safe(&self, cpu_pct: u8, gpu_pct: u8) -> Result<(), String> {
-        if !matches!(self.status, HpWmiStatus::Ready { .. }) {
-            return Err("HP WMI unavailable or not elevated".to_string());
+        if cpu_pct == 0 && gpu_pct == 0 {
+            return self.restore_auto_fans();
         }
-        let levels = encode_safe_fan_levels(cpu_pct, gpu_pct, self.cpu_max_lvl, self.gpu_max_lvl);
+        let (Some(cpu_max_lvl), Some(gpu_max_lvl)) = (self.cpu_max_lvl, self.gpu_max_lvl) else {
+            return Err("Manual fan control disabled: no verified 0x2F fan table".to_string());
+        };
+        if !matches!(
+            self.status,
+            HpWmiStatus::Ready {
+                has_fan_control: true,
+                ..
+            }
+        ) {
+            return Err("HP WMI fan control unavailable or not elevated".to_string());
+        }
+        let levels = encode_safe_fan_levels(cpu_pct, gpu_pct, cpu_max_lvl, gpu_max_lvl);
         let (rc, _) = self.bios_call_128(CMD_VICTUS_S_FAN_SPEED_SET, &levels)?;
         if rc == 0 {
-            let active = levels[0] > 0 || levels[1] > 0;
-            self.manual_active.set(active);
-            self.last_keepalive.set(active.then(Instant::now));
+            self.manual_active.set(true);
+            self.last_keepalive.set(Some(Instant::now()));
+            self.keepalive_fails.set(0);
+            self.keepalive_backoff_until.set(None);
             Ok(())
         } else {
             Err(format!("HP BIOS rejected fan target (code {rc})"))
@@ -573,27 +686,52 @@ impl HpWmiClient {
         if !self.manual_active.get() {
             return false;
         }
+        if let Some(until) = self.keepalive_backoff_until.get() {
+            if Instant::now() < until {
+                return false;
+            }
+        }
         needs_keepalive_elapsed(self.last_keepalive.get(), Instant::now())
     }
 
-    /// Refreshes an active `0x2E` manual fan target every 45 s so HP BIOS doesn't auto-revert.
+    /// Refreshes an active `0x2E` manual fan target every 45 s with failure backoff.
+    /// After 3 consecutive failures, attempts to restore BIOS Auto to avoid stale states.
     pub fn keep_alive_tick(&self, cpu_pct: u8, gpu_pct: u8) -> Result<(), String> {
         if !self.needs_keepalive() {
             return Ok(());
         }
-        self.set_fan_levels_safe(cpu_pct, gpu_pct)
+        match self.set_fan_levels_safe(cpu_pct, gpu_pct) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let fails = self.keepalive_fails.get().saturating_add(1);
+                self.keepalive_fails.set(fails);
+                self.keepalive_backoff_until
+                    .set(Some(Instant::now() + Duration::from_secs(KEEPALIVE_FAIL_BACKOFF_SECS)));
+                if fails >= KEEPALIVE_MAX_FAILS {
+                    let _ = self.restore_auto_fans();
+                }
+                Err(e)
+            }
+        }
     }
 
-    /// Hands fan control cleanly back to HP BIOS automatic thermal management.
+    /// Restores HP BIOS automatic thermal/fan management via `0x1A` `[0xFF, policy, 1, 0]`.
+    /// Never sends `0x2E [0, 0]`. Clears `manual_active` ONLY when BIOS confirms `rc == 0`.
     pub fn restore_auto_fans(&self) -> Result<(), String> {
         if !matches!(self.status, HpWmiStatus::Ready { .. }) {
             return Ok(());
         }
-        let _ = self.bios_call_128(CMD_VICTUS_S_FAN_SPEED_SET, &[0, 0]);
-        let _ = self.set_thermal_policy(ThermalPolicy::Auto);
-        self.manual_active.set(false);
-        self.last_keepalive.set(None);
-        Ok(())
+        let payload = encode_thermal_policy_payload(self.last_policy.get(), true);
+        let (rc, _) = self.bios_call_128(CMD_SET_PERFORMANCE_MODE, &payload)?;
+        if rc == 0 {
+            self.manual_active.set(false);
+            self.last_keepalive.set(None);
+            self.keepalive_fails.set(0);
+            self.keepalive_backoff_until.set(None);
+            Ok(())
+        } else {
+            Err(format!("Failed to restore BIOS Auto fans (code {rc})"))
+        }
     }
 
     fn has_bios_event_schema(&self) -> bool {
@@ -603,17 +741,36 @@ impl HpWmiClient {
         let mut cls: Option<IWbemClassObject> = None;
         unsafe {
             services
-                .GetObject(&BSTR::from("HP_BIOSEvent"), Default::default(), None, Some(&mut cls), None)
+                .GetObject(
+                    &BSTR::from("HP_BIOSEvent"),
+                    Default::default(),
+                    None,
+                    Some(&mut cls),
+                    None,
+                )
                 .is_ok()
                 && cls.is_some()
         }
     }
 }
 
+impl Drop for HpWmiClient {
+    fn drop(&mut self) {
+        if self.manual_active.get() {
+            let _ = self.restore_auto_fans();
+        }
+        // Release WMI COM interfaces explicitly before `_com` calls `CoUninitialize()`.
+        self.instance_path = None;
+        self.services = None;
+    }
+}
+
 pub fn needs_keepalive_elapsed(last: Option<Instant>, now: Instant) -> bool {
     match last {
         None => true,
-        Some(prev) => now.saturating_duration_since(prev) >= Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
+        Some(prev) => {
+            now.saturating_duration_since(prev) >= Duration::from_secs(KEEPALIVE_INTERVAL_SECS)
+        }
     }
 }
 
@@ -664,7 +821,7 @@ fn skipped_probe(cmd: &str, reason: &str) -> WmiCmdProbe {
 }
 
 fn run_readonly_cmd_probe(client: &HpWmiClient, label: &str, cmd_type: u32) -> WmiCmdProbe {
-    match client.bios_call_128(cmd_type, &[]) {
+    match client.bios_call_128(cmd_type, &[0u8; 4]) {
         Ok((rc, data)) => WmiCmdProbe {
             command: label.to_string(),
             ok: rc == 0,
@@ -682,8 +839,6 @@ fn run_readonly_cmd_probe(client: &HpWmiClient, label: &str, cmd_type: u32) -> W
     }
 }
 
-/// Generates a strictly read-only HP WMI diagnostic report.
-/// Safe to call unprivileged (reports `NotElevated` cleanly without errors or writes).
 pub fn probe_wmi_report() -> WmiProbeReport {
     let hw = detect_hardware();
     let elevated = is_elevated();
@@ -747,7 +902,6 @@ pub fn probe_wmi_report() -> WmiProbeReport {
     }
 }
 
-/// Writes the read-only WMI diagnostic report to `%TEMP%\victus_wmi_probe.json`.
 pub fn write_wmi_probe_temp() -> Result<PathBuf, String> {
     let report = probe_wmi_report();
     let json = serde_json::to_string_pretty(&report)
@@ -757,28 +911,6 @@ pub fn write_wmi_probe_temp() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-impl Drop for HpWmiClient {
-    fn drop(&mut self) {
-        if self.manual_active.get() {
-            let _ = self.restore_auto_fans();
-        }
-    }
-}
-
-fn decode_fan_table_max_levels(data: &[u8]) -> Option<(u8, u8)> {
-    // Expect at least a tiny header; validate sane level bounds (20..=100).
-    if data.len() < 4 {
-        return None;
-    }
-    let c_max = data[0];
-    let g_max = data[1];
-    if (20..=100).contains(&c_max) && (20..=100).contains(&g_max) {
-        Some((c_max, g_max))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,34 +918,51 @@ mod tests {
     #[test]
     fn encode_safe_fan_levels_hard_caps_at_80_pct() {
         let levels = encode_safe_fan_levels(100, 95, 55, 55);
-        // 80% of 55 = 44 (never 55 / 100%).
         assert_eq!(levels, [44, 44]);
         assert_eq!(encode_safe_fan_levels(0, 50, 55, 55), [0, 28]);
     }
 
     #[test]
-    fn decode_victus_s_rpms_handles_valid_and_short() {
+    fn decode_victus_s_rpms_and_legacy_be16() {
         assert_eq!(decode_victus_s_fan_rpms(&[22, 24]), (Some(2200), Some(2400)));
         assert_eq!(decode_victus_s_fan_rpms(&[0, 0]), (Some(0), Some(0)));
         assert_eq!(decode_victus_s_fan_rpms(&[200, 10]), (None, Some(1000)));
         assert_eq!(decode_victus_s_fan_rpms(&[22]), (None, None));
+
+        assert_eq!(decode_legacy_fan_rpm(&[0, 0, 0x0B, 0xB8]), Some(3000));
+        assert_eq!(decode_legacy_fan_rpm(&[0, 0, 0xFF, 0xFF]), None);
+    }
+
+    #[test]
+    fn decode_fan_table_skips_2_byte_header() {
+        // Header (2 bytes): [2, 0] + two 3-byte entries: [25, 22, 30], [52, 48, 45]
+        let raw = [2, 0, 25, 22, 30, 52, 48, 45];
+        assert_eq!(decode_fan_table_max_levels(&raw), Some((52, 48)));
+        // Header-only or malformed bytes rejected (previously misread header!).
+        assert_eq!(decode_fan_table_max_levels(&[40, 40, 0, 0]), None);
+    }
+
+    #[test]
+    fn thermal_policy_payload_format() {
+        assert_eq!(
+            encode_thermal_policy_payload(ThermalPolicy::Auto, true),
+            [0xFF, 0x30, 1, 0x00]
+        );
+        assert_eq!(
+            encode_thermal_policy_payload(ThermalPolicy::Perf, false),
+            [0xFF, 0x31, 0, 0x00]
+        );
+        assert_eq!(
+            encode_thermal_policy_payload(ThermalPolicy::Cool, true),
+            [0xFF, 0x50, 1, 0x00]
+        );
     }
 
     #[test]
     fn decode_acpi_thermal_sanity_checks() {
         assert_eq!(decode_acpi_thermal_dk(3232), Some(50.05002));
         assert_eq!(decode_acpi_thermal_dk(0), None);
-        assert_eq!(decode_acpi_thermal_dk(5000), None); // 226°C rejected
-    }
-
-    #[test]
-    fn thermal_policy_parsing_and_codes() {
-        assert_eq!(ThermalPolicy::Cool.code(), 0x50);
-        assert_eq!(ThermalPolicy::Auto.code(), 0x30);
-        assert_eq!(ThermalPolicy::Perf.code(), 0x31);
-        assert_eq!(ThermalPolicy::from_str_loose("cool"), Some(ThermalPolicy::Cool));
-        assert_eq!(ThermalPolicy::from_str_loose("auto"), Some(ThermalPolicy::Auto));
-        assert_eq!(ThermalPolicy::from_str_loose("perf"), Some(ThermalPolicy::Perf));
+        assert_eq!(decode_acpi_thermal_dk(5000), None);
     }
 
     #[test]

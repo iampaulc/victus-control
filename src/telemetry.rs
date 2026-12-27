@@ -1,27 +1,38 @@
-use crate::hardware::{find_nvidia_pci_instance, read_power_status, PowerStatusInfo};
+use crate::hardware::{find_nvidia_pci_instance, read_devinst_pci_bus_id, read_power_status, PowerStatusInfo};
 use crate::hp_wmi::{is_elevated, HpWmiClient};
 use serde::Serialize;
-use std::ffi::{c_void, OsStr};
+use std::ffi::{c_char, c_void, CString, OsStr};
 use std::os::windows::ffi::OsStrExt;
-use windows::core::{w, PCWSTR};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
 };
-use windows::Win32::Devices::Properties::{DEVPKEY_Device_PowerData, DEVPROPTYPE};
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_PowerData, DEVPROPTYPE, DEVPROP_TYPE_BINARY,
+};
 use windows::Win32::Foundation::{FreeLibrary, FILETIME, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
 };
 use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
 use windows::Win32::System::SystemInformation::{
-    GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+    GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
-use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::System::Threading::{
+    GetActiveProcessorCount, GetSystemTimes, ALL_PROCESSOR_GROUPS,
+};
 
-/// Power state value matching Win32 `DEVICE_POWER_STATE::PowerDeviceD0`.
+/// `DEVICE_POWER_STATE::PowerDeviceD0` = 1, `D1..D3` = 2..=4.
 const POWER_DEVICE_D0: u32 = 1;
+const MIN_CM_POWER_DATA_SIZE: usize = 56;
+const WMI_TEMP_CACHE_SECS: u64 = 3;
+const PDH_RETRY_BACKOFF_SECS: u64 = 15;
+const GPU_SEARCH_RETRY_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "state")]
@@ -105,22 +116,44 @@ fn read_base_and_current_mhz(cpu_count: usize) -> Option<(u32, u32)> {
     if status.0 != 0 || buf.is_empty() {
         return None;
     }
-    let max_mhz = buf[0].max_mhz;
+    let max_mhz = buf.iter().map(|i| i.max_mhz).max().unwrap_or(0);
     let current_mhz = buf.iter().map(|i| i.current_mhz).max().unwrap_or(max_mhz);
     Some((max_mhz, current_mhz))
 }
 
-fn locate_nvidia_devinst() -> Option<u32> {
+pub(crate) fn locate_nvidia_devinst_and_bus() -> Option<(u32, Option<String>)> {
     let instance_id = find_nvidia_pci_instance()?;
     let wide = to_wide_null(&instance_id);
     let mut devinst: u32 = 0;
     let cr = unsafe {
         CM_Locate_DevNodeW(&mut devinst, PCWSTR(wide.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
     };
-    (cr == CR_SUCCESS && devinst != 0).then_some(devinst)
+    if cr != CR_SUCCESS || devinst == 0 {
+        return None;
+    }
+    let bus_id = read_devinst_pci_bus_id(devinst);
+    Some((devinst, bus_id))
 }
 
-fn read_devinst_power_state(devinst: u32) -> Option<u32> {
+/// Validates `DEVPKEY_Device_PowerData` strictly (`DEVPROP_TYPE_BINARY`, `PD_Size >= 56`).
+/// Returns `Some(false)` for D0 (awake), `Some(true)` for D1–D3 (sleeping), `None` for invalid/unspecified.
+pub fn parse_cm_power_data(prop_type: DEVPROPTYPE, buf: &[u8]) -> Option<bool> {
+    if prop_type != DEVPROP_TYPE_BINARY || buf.len() < MIN_CM_POWER_DATA_SIZE {
+        return None;
+    }
+    let pd_size = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if pd_size < MIN_CM_POWER_DATA_SIZE {
+        return None;
+    }
+    let state = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    match state {
+        POWER_DEVICE_D0 => Some(false),
+        2..=4 => Some(true),
+        _ => None,
+    }
+}
+
+fn read_devinst_sleeping(devinst: u32) -> Option<bool> {
     let mut prop_type = DEVPROPTYPE::default();
     let mut buf = [0u8; 64];
     let mut buf_len = buf.len() as u32;
@@ -134,16 +167,16 @@ fn read_devinst_power_state(devinst: u32) -> Option<u32> {
             0,
         )
     };
-    if cr != CR_SUCCESS || buf_len < 8 {
+    if cr != CR_SUCCESS {
         return None;
     }
-    Some(u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]))
+    let len = (buf_len as usize).min(buf.len());
+    parse_cm_power_data(prop_type, &buf[..len])
 }
 
 pub fn is_dgpu_sleeping_d3() -> Option<bool> {
-    let devinst = locate_nvidia_devinst()?;
-    let state = read_devinst_power_state(devinst)?;
-    Some(state != POWER_DEVICE_D0)
+    let (devinst, _) = locate_nvidia_devinst_and_bus()?;
+    read_devinst_sleeping(devinst)
 }
 
 #[repr(C)]
@@ -161,11 +194,58 @@ struct NvmlMemory {
 
 type FnNvmlInit = unsafe extern "C" fn() -> i32;
 type FnNvmlShutdown = unsafe extern "C" fn() -> i32;
+type FnNvmlGetHandleByPciBusId = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> i32;
 type FnNvmlGetHandleByIndex = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
 type FnNvmlGetTemp = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 type FnNvmlGetPower = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 type FnNvmlGetUtil = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
 type FnNvmlGetMem = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
+
+/// Loads `nvml.dll` strictly from System32 (mitigates DLL hijacking when elevated).
+pub(crate) unsafe fn load_nvml_system32() -> Option<HMODULE> {
+    LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()
+}
+
+/// Resolves NVML device handle matching our discovered PCI bus ID (falls back to index 0 only
+/// when bus ID is unavailable).
+pub(crate) unsafe fn resolve_nvml_device(
+    module: HMODULE,
+    pci_bus_id: Option<&str>,
+) -> Option<*mut c_void> {
+    let mut device: *mut c_void = std::ptr::null_mut();
+    if let (Some(bus_id), Some(by_bus_ptr)) = (
+        pci_bus_id,
+        GetProcAddress(
+            module,
+            PCSTR(c"nvmlDeviceGetHandleByPciBusId_v2".as_ptr().cast()),
+        ),
+    ) {
+        let by_bus: FnNvmlGetHandleByPciBusId =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, FnNvmlGetHandleByPciBusId>(
+                by_bus_ptr,
+            );
+        if let Ok(c_bus) = CString::new(bus_id) {
+            if by_bus(c_bus.as_ptr(), &mut device) == 0 && !device.is_null() {
+                return Some(device);
+            }
+        }
+        return None;
+    }
+
+    let by_idx_ptr = GetProcAddress(
+        module,
+        PCSTR(c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast()),
+    )?;
+    let by_idx: FnNvmlGetHandleByIndex =
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, FnNvmlGetHandleByIndex>(
+            by_idx_ptr,
+        );
+    if by_idx(0, &mut device) == 0 && !device.is_null() {
+        Some(device)
+    } else {
+        None
+    }
+}
 
 struct NvmlClient {
     module: HMODULE,
@@ -178,12 +258,12 @@ struct NvmlClient {
 }
 
 impl NvmlClient {
-    fn load() -> Option<Self> {
+    fn load(pci_bus_id: Option<&str>) -> Option<Self> {
         unsafe {
-            let module = LoadLibraryW(w!("nvml.dll")).ok()?;
+            let module = load_nvml_system32()?;
             macro_rules! sym {
                 ($name:expr, $ty:ty) => {{
-                    let ptr = GetProcAddress(module, windows::core::PCSTR($name.as_ptr()));
+                    let ptr = GetProcAddress(module, PCSTR($name.as_ptr()));
                     match ptr {
                         Some(f) => {
                             std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f)
@@ -198,8 +278,6 @@ impl NvmlClient {
 
             let init: FnNvmlInit = sym!(b"nvmlInit_v2\0", FnNvmlInit);
             let shutdown: FnNvmlShutdown = sym!(b"nvmlShutdown\0", FnNvmlShutdown);
-            let get_handle: FnNvmlGetHandleByIndex =
-                sym!(b"nvmlDeviceGetHandleByIndex_v2\0", FnNvmlGetHandleByIndex);
             let get_temp: FnNvmlGetTemp = sym!(b"nvmlDeviceGetTemperature\0", FnNvmlGetTemp);
             let get_power: FnNvmlGetPower = sym!(b"nvmlDeviceGetPowerUsage\0", FnNvmlGetPower);
             let get_util: FnNvmlGetUtil =
@@ -210,12 +288,11 @@ impl NvmlClient {
                 let _ = FreeLibrary(module);
                 return None;
             }
-            let mut device: *mut c_void = std::ptr::null_mut();
-            if get_handle(0, &mut device) != 0 || device.is_null() {
+            let Some(device) = resolve_nvml_device(module, pci_bus_id) else {
                 let _ = shutdown();
                 let _ = FreeLibrary(module);
                 return None;
-            }
+            };
 
             Some(Self {
                 module,
@@ -229,48 +306,44 @@ impl NvmlClient {
         }
     }
 
-    fn read_snapshot(&self) -> GpuState {
+    fn read_snapshot(&self) -> Option<GpuState> {
         let mut temp_u32 = 0u32;
-        let temp_c = if unsafe { (self.get_temp)(self.device, 0, &mut temp_u32) } == 0 {
-            Some(temp_u32 as f32)
-        } else {
-            None
-        };
+        let temp_rc = unsafe { (self.get_temp)(self.device, 0, &mut temp_u32) };
+        let temp_c = (temp_rc == 0).then_some(temp_u32 as f32);
 
         let mut mw = 0u32;
-        let power_w = if unsafe { (self.get_power)(self.device, &mut mw) } == 0 {
-            Some(mw as f32 / 1000.0)
-        } else {
-            None
-        };
+        let power_rc = unsafe { (self.get_power)(self.device, &mut mw) };
+        let power_w = (power_rc == 0).then_some(mw as f32 / 1000.0);
 
         let mut util = NvmlUtilization { gpu: 0, memory: 0 };
-        let util_pct = if unsafe { (self.get_util)(self.device, &mut util) } == 0 {
-            Some(util.gpu)
-        } else {
-            None
-        };
+        let util_rc = unsafe { (self.get_util)(self.device, &mut util) };
+        let util_pct = (util_rc == 0).then_some(util.gpu);
 
         let mut mem = NvmlMemory {
             total: 0,
             free: 0,
             used: 0,
         };
-        let (mem_used_mb, mem_total_mb) =
-            if unsafe { (self.get_mem)(self.device, &mut mem) } == 0 {
-                const MIB: u64 = 1024 * 1024;
-                (Some((mem.used / MIB) as u32), Some((mem.total / MIB) as u32))
-            } else {
-                (None, None)
-            };
+        let mem_rc = unsafe { (self.get_mem)(self.device, &mut mem) };
+        let (mem_used_mb, mem_total_mb) = if mem_rc == 0 {
+            const MIB: u64 = 1024 * 1024;
+            (Some((mem.used / MIB) as u32), Some((mem.total / MIB) as u32))
+        } else {
+            (None, None)
+        };
 
-        GpuState::Active {
+        // If every NVML query failed (e.g. driver reset / GPU lost), signal client teardown.
+        if temp_rc != 0 && power_rc != 0 && util_rc != 0 && mem_rc != 0 {
+            return None;
+        }
+
+        Some(GpuState::Active {
             temp_c,
             power_w,
             util_pct,
             mem_used_mb,
             mem_total_mb,
-        }
+        })
     }
 }
 
@@ -310,11 +383,11 @@ impl PdhPerfCounter {
             }
             return None;
         }
-        let _ = unsafe { PdhCollectQueryData(query) };
+        let primed = unsafe { PdhCollectQueryData(query) } == 0;
         Some(Self {
             query,
             counter,
-            primed: true,
+            primed,
         })
     }
 
@@ -348,19 +421,20 @@ impl Drop for PdhPerfCounter {
     }
 }
 
-/// Lightweight telemetry sampler. Never spawns processes, never abuses WMI,
-/// and strictly checks `DEVPKEY_Device_PowerData` before touching NVML.
-/// Optional HP WMI fan/temp readings are queried ONLY when elevated.
 pub struct TelemetrySampler {
     prev_times: Option<(u64, u64, u64)>,
     cpu_count: usize,
     base_mhz: u32,
     pdh: Option<PdhPerfCounter>,
+    pdh_retry_after: Option<Instant>,
     gpu_devinst: Option<u32>,
-    gpu_searched: bool,
+    gpu_bus_id: Option<String>,
+    gpu_retry_after: Option<Instant>,
     nvml: Option<NvmlClient>,
     wmi: Option<HpWmiClient>,
     wmi_probed: bool,
+    last_wmi_sample: Option<Instant>,
+    cached_wmi: (Option<f32>, Option<u16>, Option<u16>),
 }
 
 impl Default for TelemetrySampler {
@@ -371,30 +445,37 @@ impl Default for TelemetrySampler {
 
 impl TelemetrySampler {
     pub fn new() -> Self {
-        let mut info = SYSTEM_INFO::default();
-        unsafe { GetSystemInfo(&mut info) };
-        let cpu_count = info.dwNumberOfProcessors.max(1) as usize;
+        let cpu_count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1) as usize;
         let base_mhz = read_base_and_current_mhz(cpu_count)
             .map(|(m, _)| m)
             .unwrap_or(0);
+        let gpu = locate_nvidia_devinst_and_bus();
+        let pdh = PdhPerfCounter::open();
+        let pdh_retry_after = pdh
+            .is_none()
+            .then(|| Instant::now() + Duration::from_secs(PDH_RETRY_BACKOFF_SECS));
 
-        let gpu_devinst = locate_nvidia_devinst();
         Self {
             prev_times: read_system_times(),
             cpu_count,
             base_mhz,
-            pdh: PdhPerfCounter::open(),
-            gpu_devinst,
-            gpu_searched: true,
+            pdh,
+            pdh_retry_after,
+            gpu_devinst: gpu.as_ref().map(|(d, _)| *d),
+            gpu_bus_id: gpu.and_then(|(_, b)| b),
+            gpu_retry_after: None,
             nvml: None,
             wmi: None,
             wmi_probed: false,
+            last_wmi_sample: None,
+            cached_wmi: (None, None, None),
         }
     }
 
     pub fn pause(&mut self) {
         self.nvml = None;
         self.pdh = None;
+        self.pdh_retry_after = None;
         self.prev_times = None;
     }
 
@@ -415,10 +496,22 @@ impl TelemetrySampler {
             }
             _ => None,
         };
-        self.prev_times = now_times;
+        if now_times.is_some() {
+            self.prev_times = now_times;
+        }
 
         if self.pdh.is_none() {
-            self.pdh = PdhPerfCounter::open();
+            let can_retry = self
+                .pdh_retry_after
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if can_retry {
+                self.pdh = PdhPerfCounter::open();
+                self.pdh_retry_after = self
+                    .pdh
+                    .is_none()
+                    .then(|| Instant::now() + Duration::from_secs(PDH_RETRY_BACKOFF_SECS));
+            }
         }
         let cpu_mhz = if let (Some(pdh), true) = (self.pdh.as_mut(), self.base_mhz > 0) {
             pdh.read_pct()
@@ -431,17 +524,25 @@ impl TelemetrySampler {
         let (ram_used_gb, ram_total_gb) = read_ram_gb();
         let power_status = read_power_status();
 
-        // Only probe WMI when elevated (zero COM overhead & zero Access Denied errors unprivileged).
-        if !self.wmi_probed && is_elevated() {
-            self.wmi = Some(HpWmiClient::probe());
+        if !self.wmi_probed {
             self.wmi_probed = true;
-        }
-        let (cpu_temp_c, fan_cpu_rpm, fan_gpu_rpm) = match self.wmi.as_ref() {
-            Some(wmi) => {
-                let (fc, fg) = wmi.read_fan_rpms();
-                (wmi.read_cpu_temp_wmi(), fc, fg)
+            if is_elevated() {
+                self.wmi = Some(HpWmiClient::probe());
             }
-            None => (None, None, None),
+        }
+        let (cpu_temp_c, fan_cpu_rpm, fan_gpu_rpm) = if let Some(wmi) = self.wmi.as_ref() {
+            let should_refresh = self
+                .last_wmi_sample
+                .map(|t| t.elapsed() >= Duration::from_secs(WMI_TEMP_CACHE_SECS))
+                .unwrap_or(true);
+            if should_refresh {
+                let (fc, fg) = wmi.read_fan_rpms();
+                self.cached_wmi = (wmi.read_cpu_temp_wmi(), fc, fg);
+                self.last_wmi_sample = Some(Instant::now());
+            }
+            self.cached_wmi
+        } else {
+            (None, None, None)
         };
 
         let gpu_state = self.sample_gpu_safe();
@@ -460,31 +561,84 @@ impl TelemetrySampler {
     }
 
     fn sample_gpu_safe(&mut self) -> GpuState {
-        if !self.gpu_searched {
-            self.gpu_devinst = locate_nvidia_devinst();
-            self.gpu_searched = true;
+        if self.gpu_devinst.is_none() {
+            let can_retry = self
+                .gpu_retry_after
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if can_retry {
+                if let Some((d, b)) = locate_nvidia_devinst_and_bus() {
+                    self.gpu_devinst = Some(d);
+                    self.gpu_bus_id = b;
+                    self.gpu_retry_after = None;
+                } else {
+                    self.gpu_retry_after =
+                        Some(Instant::now() + Duration::from_secs(GPU_SEARCH_RETRY_SECS));
+                    self.nvml = None;
+                    return GpuState::Unavailable;
+                }
+            } else {
+                return GpuState::Unavailable;
+            }
         }
+
         let Some(devinst) = self.gpu_devinst else {
-            self.nvml = None;
             return GpuState::Unavailable;
         };
 
-        let Some(pstate) = read_devinst_power_state(devinst) else {
-            self.nvml = None;
-            return GpuState::Unavailable;
-        };
-
-        if pstate != POWER_DEVICE_D0 {
-            self.nvml = None;
-            return GpuState::SleepingD3;
+        match read_devinst_sleeping(devinst) {
+            Some(true) => {
+                self.nvml = None;
+                return GpuState::SleepingD3;
+            }
+            None => {
+                self.nvml = None;
+                return GpuState::Unavailable;
+            }
+            Some(false) => {}
         }
 
         if self.nvml.is_none() {
-            self.nvml = NvmlClient::load();
+            self.nvml = NvmlClient::load(self.gpu_bus_id.as_deref());
         }
-        match self.nvml.as_ref() {
-            Some(client) => client.read_snapshot(),
-            None => GpuState::Unavailable,
+        let Some(client) = self.nvml.as_ref() else {
+            return GpuState::Unavailable;
+        };
+        match client.read_snapshot() {
+            Some(state) => state,
+            None => {
+                self.nvml = None;
+                GpuState::Unavailable
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cm_power_data_validates_type_size_and_state() {
+        let mut buf = [0u8; 56];
+        buf[0..4].copy_from_slice(&56u32.to_ne_bytes());
+
+        // D0 -> awake (Some(false))
+        buf[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        assert_eq!(parse_cm_power_data(DEVPROP_TYPE_BINARY, &buf), Some(false));
+
+        // D3 -> sleeping (Some(true))
+        buf[4..8].copy_from_slice(&4u32.to_ne_bytes());
+        assert_eq!(parse_cm_power_data(DEVPROP_TYPE_BINARY, &buf), Some(true));
+
+        // Unspecified (0) or invalid (9) -> None (not misclassified as D3!)
+        buf[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        assert_eq!(parse_cm_power_data(DEVPROP_TYPE_BINARY, &buf), None);
+        buf[4..8].copy_from_slice(&9u32.to_ne_bytes());
+        assert_eq!(parse_cm_power_data(DEVPROP_TYPE_BINARY, &buf), None);
+
+        // Wrong prop type or truncated buffer rejected
+        assert_eq!(parse_cm_power_data(DEVPROPTYPE(0), &buf), None);
+        assert_eq!(parse_cm_power_data(DEVPROP_TYPE_BINARY, &buf[..8]), None);
     }
 }
