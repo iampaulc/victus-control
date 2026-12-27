@@ -9,6 +9,7 @@ pub mod hp_wmi;
 pub mod i18n;
 pub mod omen_key;
 pub mod power;
+pub mod profiles;
 pub mod ryzen;
 pub mod telemetry;
 pub mod ui;
@@ -28,8 +29,9 @@ pub use fan_curve::{
 pub use gpu_wake::{inspect_gpu_processes, GpuProcessInfo, GpuWakeReport};
 pub use hardware::{detect_hardware, read_power_status, HardwareInfo, PowerSource, PowerStatusInfo};
 pub use hp_wmi::{
-    is_elevated, probe_wmi_report, relaunch_as_admin, write_wmi_probe_temp, HpWmiClient,
-    HpWmiStatus, ThermalPolicy, WmiCmdProbe, WmiProbeReport, KEEPALIVE_INTERVAL_SECS,
+    decode_fan_table_entries, encode_safe_fan_levels_with_table, estimate_fan_rpm_and_db,
+    is_elevated, probe_wmi_report, relaunch_as_admin, write_wmi_probe_temp, FanTableEntry,
+    HpWmiClient, HpWmiStatus, ThermalPolicy, WmiCmdProbe, WmiProbeReport, KEEPALIVE_INTERVAL_SECS,
 };
 pub use i18n::{strings, Lang, Strings};
 pub use omen_key::{
@@ -39,6 +41,7 @@ pub use power::{
     apply_mode, apply_mode_core, detect_current_mode, handle_power_source_change, mode_hint,
     mode_label, read_power_state, thermal_policy_for_mode, PowerMode, PowerState,
 };
+pub use profiles::{find_running_profile, normalize_exe_name, sanitize_profiles, AppProfile};
 pub use ryzen::{apply_apu_limits, detect_ryzenadj, is_amd_ryzen_cpu, preset_mw};
 pub use telemetry::{
     is_dgpu_sleeping_d3, parse_cm_power_data, GpuState, TelemetrySampler, TelemetrySnapshot,

@@ -18,10 +18,14 @@ Lightweight, safe, native Rust power, display & fan utility for **HP Victus / Om
   - **Perf Max**: High Performance plan (`SCHEME_MIN`), CPU max `100%`, aggressive boost (`PERFBOOSTMODE=2`).
 - **Display refresh rate switcher** (`EnumDisplaySettingsW` / `ChangeDisplaySettingsW`): instant switching across supported rates at your current resolution.
 - **Dedicated OMEN / Victus key remapping** (`WH_KEYBOARD_LL` on the GUI thread, zero extra threads): `Off | App | Mode | Hz`.
+- **Per-app / game profiles** (lightweight `CreateToolhelp32Snapshot` every 5 s, active only when profiles are configured): automatically switches power mode & refresh rate on launch and restores previous state on exit.
+- **Embedded native multi-size icon** (16/32/48 px monochrome graphite generated at build time, zero external assets).
 - **Optional elevated HP WMI fan & thermal control** (`asInvoker` manifest — zero forced UAC on boot):
-  - Read-only fan RPM (`0x2D` / `0x11`) & ACPI CPU temperature when elevated.
+  - Verified on **HP Victus 16-s0xxx (`8BD4`, BIOS `F.31`)** — see [`boards.json`](boards.json).
+  - Read-only fan RPM (`0x2D` / `0x11`), full `0x2F` fan table parsing (real min/max RPM & dB tooltips), and ACPI CPU temperature when elevated.
   - BIOS thermal policy switcher (`Cool` / `Auto` / `Perf`, `0x1A`).
   - Interactive 5-point custom fan curve with step-down hysteresis, **hard 80% cap**, 45 s keep-alive, and emergency BIOS Auto handoff at `≥ 93 °C`.
+- **Note on laptop GPU voltage / power limit**: On HP Victus RTX 40-series laptops, mobile VBIOS locks `nvmlDeviceSetPowerManagementLimit` and Ryzen non-HX CPUs lock undervolting; VictusControl exposes honest read-only telemetry and safe optional `RyzenAdj` wattage presets instead.
 - **On-demand dGPU wake diagnostics**: inspect which processes currently hold your NVIDIA dGPU awake (checks `D3` first — never wakes a sleeping GPU!).
 - **Optional external AMD `RyzenAdj` APU limits**: opt-in, clamped `10–75 W` (`Silence 15/20/18 W`, `Balanced 35/45/40 W`, `PerfMax 54/65/54 W`). No unsigned drivers bundled.
 - **Opt-in elevated autostart** via Task Scheduler (`ONLOGON /RL HIGHEST`), mutually exclusive with standard HKCU Run autostart.
@@ -36,6 +40,10 @@ VictusControl.exe --refresh 60|144
 VictusControl.exe --omen-key off|toggle|mode|hz
 VictusControl.exe --tab control|fans|system
 VictusControl.exe --probe-wmi [--json]
+VictusControl.exe --profile list [--json]
+VictusControl.exe --profile add "Cyberpunk" Cyberpunk2077.exe perf 144
+VictusControl.exe --profile remove Cyberpunk2077.exe
+VictusControl.exe --profile clear
 VictusControl.exe --gpu-procs [--json]
 VictusControl.exe --ryzen-status [--json]
 VictusControl.exe --fan-status [--json]

@@ -1,6 +1,7 @@
 use crate::fan_curve::{sanitize_hysteresis, sanitize_points, FanCurveConfig};
 use crate::omen_key::OmenKeyAction;
 use crate::power::PowerMode;
+use crate::profiles::{sanitize_profiles, AppProfile};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
@@ -49,6 +50,8 @@ pub struct AppConfig {
     #[serde(default = "default_omen_action")]
     pub omen_key_action: OmenKeyAction,
     pub ryzen_limits_enabled: bool,
+    pub auto_profiles_enabled: bool,
+    pub profiles: Vec<AppProfile>,
 }
 
 impl Default for AppConfig {
@@ -69,6 +72,8 @@ impl Default for AppConfig {
             thermal_policy_sync: false,
             omen_key_action: default_omen_action(),
             ryzen_limits_enabled: false,
+            auto_profiles_enabled: true,
+            profiles: Vec::new(),
         }
     }
 }
@@ -97,6 +102,7 @@ impl AppConfig {
         } else {
             default_lang()
         };
+        self.profiles = sanitize_profiles(&self.profiles);
     }
 
     pub fn load() -> Self {

@@ -1,6 +1,6 @@
 use crate::fan_curve::{FanCurvePoint, MAX_SAFE_FAN_PCT};
 use crate::hardware::{HardwareInfo, PowerSource};
-use crate::hp_wmi::HpWmiStatus;
+use crate::hp_wmi::{estimate_fan_rpm_and_db, FanTableEntry, HpWmiStatus};
 use crate::i18n::{strings, Lang};
 use crate::omen_key::OmenKeyAction;
 use crate::power::{mode_hint, mode_label, PowerMode, PowerState};
@@ -62,9 +62,12 @@ pub struct RenderState<'a> {
     pub auto_refresh: bool,
     pub autostart: bool,
     pub admin_autostart: bool,
+    pub auto_profiles: bool,
+    pub profile_count: usize,
     pub minimize_to_tray: bool,
     pub global_hotkey: bool,
     pub wmi_status: HpWmiStatus,
+    pub fan_table: &'a [FanTableEntry],
     pub is_elevated: bool,
     pub fan_policy: FanPolicyUi,
     pub fan_curve_enabled: bool,
@@ -619,15 +622,21 @@ impl Renderer {
 
         let opt_top = options_block_top(has_multi_hz);
         Self::draw_text(rt, brush, &self.formats.section, t.section_options, LogicalRect::new(theme::PAD_X, opt_top, theme::CONTENT_W, 15.0), theme::TEXT_MUTED);
-        Self::draw_hline(rt, brush, theme::PAD_X, theme::PAD_X + theme::CONTENT_W, opt_top + 18.0, theme::BORDER_HAIRLINE);
+        Self::draw_hline(rt, brush, theme::PAD_X, theme::PAD_X + theme::CONTENT_W, opt_top + 17.0, theme::BORDER_HAIRLINE);
 
         for (i, key) in visible_options(has_multi_hz, state.is_elevated, state.admin_autostart).into_iter().enumerate() {
             let rect = option_row_rect(i, has_multi_hz);
+            let profiles_lbl = if state.profile_count > 0 {
+                format!("{} ({})", t.opt_auto_profiles, state.profile_count)
+            } else {
+                t.opt_auto_profiles.to_string()
+            };
             let (checked, label, enabled) = match key {
                 OptionKey::AutoPower => (state.auto_power, t.opt_auto_power, true),
                 OptionKey::AutoRefresh => (state.auto_refresh, t.opt_auto_refresh, true),
                 OptionKey::Autostart => (state.autostart, t.opt_autostart, true),
                 OptionKey::AdminAutostart => (state.admin_autostart, t.opt_admin_autostart, state.is_elevated),
+                OptionKey::AutoProfiles => (state.auto_profiles && state.profile_count > 0, profiles_lbl.as_str(), state.profile_count > 0),
                 OptionKey::MinimizeToTray => (state.minimize_to_tray, t.opt_minimize_to_tray, true),
                 OptionKey::GlobalHotkey => (state.global_hotkey, t.opt_hotkey, true),
             };
@@ -865,8 +874,15 @@ impl Renderer {
             if is_drag || is_hov {
                 Self::set_color(brush, theme::ACCENT_MONO, 1.0);
                 rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r }, brush);
-                let tip = format!("{} °C → {} %", p.temp_c, p.fan_pct);
-                let tw = 82.0;
+                let (tip, tw) = if let Some((rpm, db)) = estimate_fan_rpm_and_db(p.fan_pct, state.fan_table) {
+                    if let Some(d) = db {
+                        (format!("{}°C → {}% · {} RPM · {} dB", p.temp_c, p.fan_pct, fmt_int(rpm as u32, state.lang), d), 178.0)
+                    } else {
+                        (format!("{}°C → {}% · {} RPM", p.temp_c, p.fan_pct, fmt_int(rpm as u32, state.lang)), 138.0)
+                    }
+                } else {
+                    (format!("{} °C → {} %", p.temp_c, p.fan_pct), 82.0)
+                };
                 let th = 19.0;
                 let tx = (cx - tw * 0.5).clamp(theme::PLOT_X + 2.0, theme::PLOT_X + theme::PLOT_W - tw - 2.0);
                 let ty = (cy - th - 9.0).max(theme::PLOT_Y + 2.0);

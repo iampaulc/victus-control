@@ -433,6 +433,7 @@ pub struct TelemetrySampler {
     nvml: Option<NvmlClient>,
     wmi: Option<HpWmiClient>,
     wmi_probed: bool,
+    skip_wmi: bool,
     last_wmi_sample: Option<Instant>,
     cached_wmi: (Option<f32>, Option<u16>, Option<u16>),
 }
@@ -467,8 +468,18 @@ impl TelemetrySampler {
             nvml: None,
             wmi: None,
             wmi_probed: false,
+            skip_wmi: false,
             last_wmi_sample: None,
             cached_wmi: (None, None, None),
+        }
+    }
+
+    /// Disables internal HP WMI probing when the caller already owns a cached `HpWmiClient`.
+    pub fn set_skip_wmi(&mut self, skip: bool) {
+        self.skip_wmi = skip;
+        if skip {
+            self.wmi = None;
+            self.wmi_probed = true;
         }
     }
 
@@ -524,7 +535,7 @@ impl TelemetrySampler {
         let (ram_used_gb, ram_total_gb) = read_ram_gb();
         let power_status = read_power_status();
 
-        if !self.wmi_probed {
+        if !self.wmi_probed && !self.skip_wmi {
             self.wmi_probed = true;
             if is_elevated() {
                 self.wmi = Some(HpWmiClient::probe());

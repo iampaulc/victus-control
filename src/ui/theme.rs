@@ -23,10 +23,10 @@ pub const TELEM_LABEL_Y: f32 = 126.0;
 pub const TELEM_TOP_Y: f32 = 144.0;
 pub const TELEM_ROW_H: f32 = 31.0;
 
-pub const REFRESH_ROW_Y: f32 = 276.0;
+pub const REFRESH_ROW_Y: f32 = 274.0;
 pub const CONTROL_SEG_ROW_H: f32 = 32.0;
 pub const OMEN_ROW_GAP: f32 = 2.0;
-pub const OPT_ROW_H: f32 = 22.0;
+pub const OPT_ROW_H: f32 = 20.0;
 
 // Fans tab anchors
 pub const FAN_READOUT_Y: f32 = 58.0;
@@ -111,6 +111,7 @@ pub enum OptionKey {
     AutoRefresh,
     Autostart,
     AdminAutostart,
+    AutoProfiles,
     MinimizeToTray,
     GlobalHotkey,
 }
@@ -187,6 +188,7 @@ pub struct HitCtx<'a> {
     pub supported_hz: &'a [u32],
     pub is_elevated: bool,
     pub admin_autostart_active: bool,
+    pub profile_count: usize,
     pub has_policy: bool,
     pub has_fan_ctrl: bool,
     pub ryzen_detected: bool,
@@ -246,7 +248,7 @@ pub fn omen_segment_rect(index: usize, has_multi_refresh: bool) -> LogicalRect {
 }
 
 pub fn options_block_top(has_multi_refresh: bool) -> f32 {
-    omen_row_y(has_multi_refresh) + CONTROL_SEG_ROW_H + 10.0
+    omen_row_y(has_multi_refresh) + CONTROL_SEG_ROW_H + 6.0
 }
 
 pub fn visible_options(
@@ -254,7 +256,7 @@ pub fn visible_options(
     is_elevated: bool,
     admin_autostart_active: bool,
 ) -> Vec<OptionKey> {
-    let mut opts = Vec::with_capacity(6);
+    let mut opts = Vec::with_capacity(7);
     opts.push(OptionKey::AutoPower);
     if has_multi_refresh {
         opts.push(OptionKey::AutoRefresh);
@@ -263,13 +265,14 @@ pub fn visible_options(
     if is_elevated || admin_autostart_active {
         opts.push(OptionKey::AdminAutostart);
     }
+    opts.push(OptionKey::AutoProfiles);
     opts.push(OptionKey::MinimizeToTray);
     opts.push(OptionKey::GlobalHotkey);
     opts
 }
 
 pub fn option_row_rect(index: usize, has_multi_refresh: bool) -> LogicalRect {
-    let start_y = options_block_top(has_multi_refresh) + 21.0;
+    let start_y = options_block_top(has_multi_refresh) + 19.0;
     LogicalRect::new(PAD_X, start_y + index as f32 * OPT_ROW_H, CONTENT_W, OPT_ROW_H)
 }
 
@@ -406,6 +409,9 @@ pub fn hit_test(px: f32, py: f32, ctx: &HitCtx<'_>) -> Option<HitTarget> {
                 .enumerate()
             {
                 if opt == OptionKey::AdminAutostart && !ctx.is_elevated {
+                    continue;
+                }
+                if opt == OptionKey::AutoProfiles && ctx.profile_count == 0 {
                     continue;
                 }
                 if option_row_rect(i, has_multi_hz).contains(px, py) {

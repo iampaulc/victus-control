@@ -20,6 +20,7 @@ use crate::power::{
     apply_mode_core, detect_current_mode, handle_power_source_change, mode_label,
     read_power_state, PowerMode, PowerState,
 };
+use crate::profiles::find_running_profile;
 use crate::ryzen::{apply_apu_limits, detect_ryzenadj};
 use crate::ui::render::{RenderState, Renderer, UpdateUiState};
 use crate::ui::theme::{
@@ -86,6 +87,7 @@ const TIMER_TELEMETRY: usize = 1;
 const TIMER_INITIAL_SAMPLE: usize = 2;
 const TIMER_STATUS_CLEAR: usize = 3;
 const TIMER_FAN_CURVE: usize = 4;
+const TIMER_PROFILES: usize = 5;
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const HOTKEY_VK_V: u32 = 0x56;
@@ -94,6 +96,7 @@ const TELEMETRY_INTERVAL_MS: u32 = 1500;
 const INITIAL_SAMPLE_DELAY_MS: u32 = 40;
 const STATUS_CLEAR_MS: u32 = 2400;
 const FAN_CURVE_INTERVAL_MS: u32 = 3000;
+const PROFILE_CHECK_INTERVAL_MS: u32 = 5000;
 
 const WINDOW_STYLE_FLAGS: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
@@ -139,6 +142,9 @@ struct AppState {
     last_curve_temp: f32,
     emergency_auto_latched: bool,
     auto_restored: bool,
+    active_profile_exe: Option<String>,
+    profile_saved_state: Option<(PowerMode, Option<u32>)>,
+    last_wmi_ui_sample: Option<Instant>,
     ryzen_detected: bool,
     diag_msg: Option<(String, bool)>,
     update_state: UpdateUiState,
@@ -165,6 +171,7 @@ struct DeferredActions {
     start_status_timer: bool,
     stop_status_timer: bool,
     sync_curve_timer: Option<bool>,
+    sync_profile_timer: Option<bool>,
     sync_omen_hook: Option<bool>,
     show_window: bool,
     hide_window: bool,
@@ -213,6 +220,7 @@ fn make_hit_ctx(s: &AppState) -> HitCtx<'_> {
         supported_hz: &s.supported_hz,
         is_elevated: s.is_elevated,
         admin_autostart_active: s.admin_autostart,
+        profile_count: s.config.profiles.len(),
         has_policy: can_set_policy(s.wmi_status),
         has_fan_ctrl: can_control_fans(s.wmi_status),
         ryzen_detected: s.ryzen_detected,
@@ -347,6 +355,13 @@ unsafe fn execute_actions(hwnd: HWND, actions: DeferredActions) {
             let _ = SetTimer(hwnd, TIMER_FAN_CURVE, FAN_CURVE_INTERVAL_MS, None);
         } else {
             let _ = KillTimer(hwnd, TIMER_FAN_CURVE);
+        }
+    }
+    if let Some(enable_prof) = actions.sync_profile_timer {
+        if enable_prof {
+            let _ = SetTimer(hwnd, TIMER_PROFILES, PROFILE_CHECK_INTERVAL_MS, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_PROFILES);
         }
     }
     if let Some((x, y, w, h, dpi)) = actions.dpi_pos {
@@ -789,6 +804,69 @@ fn tick_fan_curve(s: &mut AppState, actions: &mut DeferredActions) {
     }
 }
 
+fn sample_with_cached_wmi(s: &mut AppState) {
+    let mut snap = s.sampler.sample();
+    if let Some(wmi) = &s.wmi {
+        let should_refresh = s
+            .last_wmi_ui_sample
+            .map(|t| t.elapsed() >= Duration::from_secs(3))
+            .unwrap_or(true);
+        if should_refresh {
+            let (fc, fg) = wmi.read_fan_rpms();
+            snap.fan_cpu_rpm = fc;
+            snap.fan_gpu_rpm = fg;
+            snap.cpu_temp_c = wmi.read_cpu_temp_wmi();
+            s.last_wmi_ui_sample = Some(Instant::now());
+        } else {
+            snap.fan_cpu_rpm = s.snapshot.fan_cpu_rpm;
+            snap.fan_gpu_rpm = s.snapshot.fan_gpu_rpm;
+            snap.cpu_temp_c = s.snapshot.cpu_temp_c;
+        }
+    }
+    s.snapshot = snap;
+}
+
+fn tick_profiles(s: &mut AppState, actions: &mut DeferredActions) {
+    if !s.config.auto_profiles_enabled || s.config.profiles.is_empty() {
+        return;
+    }
+    match find_running_profile(&s.config.profiles) {
+        Some(prof) => {
+            if s.active_profile_exe.as_deref() == Some(prof.exe.as_str()) {
+                return;
+            }
+            if s.profile_saved_state.is_none() {
+                s.profile_saved_state = Some((s.active_mode, s.current_hz));
+            }
+            s.active_profile_exe = Some(prof.exe.clone());
+            switch_mode(s, prof.mode, actions);
+            if let Some(hz) = prof.refresh_hz {
+                if s.supported_hz.contains(&hz) {
+                    switch_refresh(s, hz, actions);
+                }
+            }
+            set_status(
+                s,
+                format!("{} · {}", prof.name, mode_label(prof.mode, s.lang)),
+                false,
+                actions,
+            );
+        }
+        None => {
+            if s.active_profile_exe.take().is_some() {
+                if let Some((prev_mode, prev_hz)) = s.profile_saved_state.take() {
+                    switch_mode(s, prev_mode, actions);
+                    if let Some(hz) = prev_hz {
+                        if s.supported_hz.contains(&hz) {
+                            switch_refresh(s, hz, actions);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn trigger_gpu_wake_check(s: &mut AppState, actions: &mut DeferredActions) {
     if s.gpu_wake_rx.is_some() {
         return;
@@ -878,6 +956,24 @@ fn toggle_option(s: &mut AppState, key: OptionKey, actions: &mut DeferredActions
         OptionKey::AdminAutostart => {
             actions.toggle_admin_autostart = Some(!s.admin_autostart);
         }
+        OptionKey::AutoProfiles => {
+            if s.config.profiles.is_empty() {
+                return;
+            }
+            s.config.auto_profiles_enabled = !s.config.auto_profiles_enabled;
+            let _ = s.config.save();
+            if !s.config.auto_profiles_enabled {
+                if let Some((prev_mode, prev_hz)) = s.profile_saved_state.take() {
+                    switch_mode(s, prev_mode, actions);
+                    if let Some(hz) = prev_hz {
+                        switch_refresh(s, hz, actions);
+                    }
+                }
+                s.active_profile_exe = None;
+            }
+            actions.sync_profile_timer = Some(s.config.auto_profiles_enabled);
+            actions.repaint = true;
+        }
         OptionKey::MinimizeToTray => {
             s.config.minimize_to_tray = !s.config.minimize_to_tray;
             let _ = s.config.save();
@@ -921,9 +1017,12 @@ unsafe fn paint(s: &mut AppState) {
         auto_refresh: s.config.auto_refresh_on_power,
         autostart: s.autostart,
         admin_autostart: s.admin_autostart,
+        auto_profiles: s.config.auto_profiles_enabled,
+        profile_count: s.config.profiles.len(),
         minimize_to_tray: s.config.minimize_to_tray,
         global_hotkey: s.config.global_hotkey,
         wmi_status: s.wmi_status,
+        fan_table: s.wmi.as_ref().map(HpWmiClient::fan_table).unwrap_or(&[]),
         is_elevated: s.is_elevated,
         fan_policy: s.fan_policy,
         fan_curve_enabled: s.config.fan_curve.enabled,
@@ -1186,14 +1285,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 TIMER_INITIAL_SAMPLE => {
                     let _ = KillTimer(hwnd, TIMER_INITIAL_SAMPLE);
                     if s.visible {
-                        s.snapshot = s.sampler.sample();
+                        sample_with_cached_wmi(s);
                         s.has_sample = true;
                         actions.repaint = true;
                     }
                 }
                 TIMER_TELEMETRY => {
                     if s.visible {
-                        s.snapshot = s.sampler.sample();
+                        sample_with_cached_wmi(s);
                         s.has_sample = true;
                         actions.repaint = true;
                     } else {
@@ -1201,6 +1300,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 }
                 TIMER_FAN_CURVE => tick_fan_curve(s, &mut actions),
+                TIMER_PROFILES => tick_profiles(s, &mut actions),
                 TIMER_STATUS_CLEAR => {
                     actions.stop_status_timer = true;
                     s.status_msg = None;
@@ -1489,6 +1589,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = KillTimer(hwnd, TIMER_TELEMETRY);
             let _ = KillTimer(hwnd, TIMER_STATUS_CLEAR);
             let _ = KillTimer(hwnd, TIMER_FAN_CURVE);
+            let _ = KillTimer(hwnd, TIMER_PROFILES);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1633,12 +1734,19 @@ pub fn run(start_minimized: bool, initial_tab: InitialTab) -> Result<(), String>
             }
         }
 
+        let profile_timer_active = config.auto_profiles_enabled && !config.profiles.is_empty();
+        let mut sampler = TelemetrySampler::new();
+        if wmi.is_some() {
+            // Avoid a duplicate COM/WMI connection when AppState already owns `HpWmiClient`.
+            sampler.set_skip_wmi(true);
+        }
+
         APP.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
                 hwnd,
                 renderer,
                 tray,
-                sampler: TelemetrySampler::new(),
+                sampler,
                 hardware,
                 power_state,
                 last_power_source: initial_ps.source,
@@ -1662,6 +1770,9 @@ pub fn run(start_minimized: bool, initial_tab: InitialTab) -> Result<(), String>
                 last_curve_temp: f32::NAN,
                 emergency_auto_latched: false,
                 auto_restored: false,
+                active_profile_exe: None,
+                profile_saved_state: None,
+                last_wmi_ui_sample: None,
                 ryzen_detected,
                 diag_msg: None,
                 update_state: UpdateUiState::Idle,
@@ -1683,6 +1794,9 @@ pub fn run(start_minimized: bool, initial_tab: InitialTab) -> Result<(), String>
 
         if curve_active {
             let _ = SetTimer(hwnd, TIMER_FAN_CURVE, FAN_CURVE_INTERVAL_MS, None);
+        }
+        if profile_timer_active {
+            let _ = SetTimer(hwnd, TIMER_PROFILES, PROFILE_CHECK_INTERVAL_MS, None);
         }
 
         if visible {

@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "boards": [
+    {
+      "board_id": "8BD4",
+      "manufacturer": "HP",
+      "model": "Victus by HP Gaming Laptop 16-s0xxx",
+      "cpu_family": "AMD Ryzen 7 7840HS w/ Radeon 780M",
+      "bios_tested": "F.31",
+      "verified_with": "VictusControl v1.0.0",
+      "hp_bios_wmi": {
+        "namespace": "root\\WMI:hpqBIntM",
+        "method": "hpqBIOSInt128",
+        "requires_matching_wmi_size_is": true,
+        "command": "0x20008",
+        "hp_bios_event_schema": true,
+        "cmd_0x10_fan_count": { "supported": true, "fans": 2 },
+        "cmd_0x11_legacy_fan": { "supported": true, "note": "Returns 0x00 on Victus S; use 0x2D instead" },
+        "cmd_0x1a_thermal_policy": { "supported": true, "payload": "[0xFF, 0x30|0x31|0x50, 0x01, 0x00]" },
+        "cmd_0x21_gpu_thermal": { "supported": true },
+        "cmd_0x23_secondary_temp": { "supported": true, "note": "Moves smoothly in C" },
+        "cmd_0x27_max_fan": { "forbidden": true, "reason": "Known EC freeze hazard on HP Victus 8BD4" },
+        "cmd_0x28_design_data": { "supported": true },
+        "cmd_0x2c_fan_mode": { "supported": true },
+        "cmd_0x2d_victus_s_rpm": { "supported": true, "unit": "rpm_div_100" },
+        "cmd_0x2e_victus_s_fan_set": { "supported": true, "note": "rc=0; capped <= 80% in VictusControl" },
+        "cmd_0x2f_victus_s_fan_table": {
+          "supported": true,
+          "header_bytes": 2,
+          "entry_bytes": 3,
+          "entries": 42,
+          "cpu_min_nonzero_rpm": 1800,
+          "gpu_min_nonzero_rpm": 2100,
+          "cpu_max_rpm": 5800,
+          "gpu_max_rpm": 6100,
+          "noise_db_range": [15, 52]
+        }
+      },
+      "keyboard_backlight_0x20009": {
+        "read_supported": true,
+        "write_verified": false
+      },
+      "nvml_power_limit": {
+        "writable": false,
+        "note": "Locked by NVIDIA Mobile VBIOS on RTX 4070 Laptop (default ceiling 80W, max 120W)"
+      }
+    }
+  ]
+}

@@ -7,6 +7,7 @@ use crate::hp_wmi::{is_elevated, probe_wmi_report, HpWmiClient, HpWmiStatus, The
 use crate::i18n::{strings, Lang};
 use crate::omen_key::OmenKeyAction;
 use crate::power::{apply_mode, mode_label, read_power_state, PowerMode};
+use crate::profiles::{normalize_exe_name, sanitize_profiles, AppProfile};
 use crate::ryzen::{detect_ryzenadj, preset_mw};
 use crate::telemetry::{GpuState, TelemetrySampler};
 use crate::update::check_latest_release;
@@ -111,6 +112,10 @@ fn print_help() {
     out_line("  VictusControl.exe --refresh <hz>                  Switch display refresh rate");
     out_line("  VictusControl.exe --omen-key <off|toggle|mode|hz> Configure OMEN key action");
     out_line("  VictusControl.exe --probe-wmi [--json]            Read-only HP WMI diagnostic");
+    out_line("  VictusControl.exe --profile list [--json]         List per-app power profiles");
+    out_line("  VictusControl.exe --profile add <name> <exe> <mode> [hz]");
+    out_line("  VictusControl.exe --profile remove <exe>          Remove a per-app profile");
+    out_line("  VictusControl.exe --profile clear                 Clear all per-app profiles");
     out_line("  VictusControl.exe --gpu-procs [--json]            Show processes waking dGPU");
     out_line("  VictusControl.exe --ryzen-status [--json]         Show optional RyzenAdj status");
     out_line("  VictusControl.exe --fan-status [--json]           Show HP WMI fan/temp status");
@@ -182,6 +187,7 @@ pub fn handle_cli(raw_args: &[String]) -> Option<i32> {
                 | "--refresh"
                 | "--omen-key"
                 | "--probe-wmi"
+                | "--profile"
                 | "--gpu-procs"
                 | "--ryzen-status"
                 | "--autostart"
@@ -253,7 +259,16 @@ pub fn handle_cli(raw_args: &[String]) -> Option<i32> {
             out_line(&format!("CPU             : {}", report.cpu_name));
             out_line(&format!("WMI status      : {:?}", report.wmi_status));
             out_line(&format!("HP_BIOSEvent    : {}", report.hp_bios_event_schema));
+            out_line(&format!(
+                "0x2F table      : {} entries (max {:?} RPM)",
+                report.fan_table_entries, report.fan_max_rpms
+            ));
             for c in [
+                &report.cmd_0x10_fan_count,
+                &report.cmd_0x21_gpu_thermal,
+                &report.cmd_0x23_secondary_temp,
+                &report.cmd_0x28_design_data,
+                &report.cmd_0x2c_fan_mode,
                 &report.cmd_0x2d_victus_s_rpm,
                 &report.cmd_0x2f_fan_table,
                 &report.cmd_0x11_legacy_fan,
@@ -277,6 +292,111 @@ pub fn handle_cli(raw_args: &[String]) -> Option<i32> {
             ));
         }
         return Some(0);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--profile") {
+        let sub = args
+            .get(pos + 1)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut cfg = AppConfig::load();
+        match sub.as_str() {
+            "list" => {
+                if wants_json {
+                    out_line(&serde_json::to_string_pretty(&cfg.profiles).unwrap_or_else(|e| {
+                        serde_json::json!({ "error": e.to_string() }).to_string()
+                    }));
+                } else if cfg.profiles.is_empty() {
+                    out_line("No app profiles configured.");
+                } else {
+                    for p in &cfg.profiles {
+                        let hz = p
+                            .refresh_hz
+                            .map(|h| format!(" @ {h} Hz"))
+                            .unwrap_or_default();
+                        out_line(&format!("  {:<20} {:<24} {}{hz}", p.name, p.exe, p.mode.as_id()));
+                    }
+                }
+                return Some(0);
+            }
+            "add" => {
+                let (Some(name), Some(raw_exe), Some(raw_mode)) =
+                    (args.get(pos + 2), args.get(pos + 3), args.get(pos + 4))
+                else {
+                    err_line("Usage: --profile add <name> <exe> <quiet|balanced|perf> [hz]");
+                    return Some(2);
+                };
+                let Some(exe) = normalize_exe_name(raw_exe) else {
+                    err_line(&format!("Invalid executable name '{raw_exe}'"));
+                    return Some(2);
+                };
+                let Some(mode) = PowerMode::from_str_loose(raw_mode) else {
+                    err_line(&format!(
+                        "Unknown mode '{raw_mode}' (expected: quiet, balanced, perf)"
+                    ));
+                    return Some(2);
+                };
+                let refresh_hz = match args.get(pos + 5).filter(|s| !s.starts_with('-')) {
+                    Some(raw_hz) => match raw_hz.parse::<u32>() {
+                        Ok(hz) if (48..=480).contains(&hz) => Some(hz),
+                        _ => {
+                            err_line(&format!("Invalid refresh rate '{raw_hz}'"));
+                            return Some(2);
+                        }
+                    },
+                    None => None,
+                };
+                cfg.profiles.retain(|p| p.exe != exe);
+                cfg.profiles.push(AppProfile {
+                    name: name.trim().to_string(),
+                    exe: exe.clone(),
+                    mode,
+                    refresh_hz,
+                });
+                cfg.profiles = sanitize_profiles(&cfg.profiles);
+                if let Err(e) = cfg.save() {
+                    err_line(&e);
+                    return Some(1);
+                }
+                out_line(&format!("Profile saved: {exe} -> {}", mode.as_id()));
+                return Some(0);
+            }
+            "remove" | "rm" | "del" => {
+                let Some(raw_exe) = args.get(pos + 2) else {
+                    err_line("Usage: --profile remove <exe>");
+                    return Some(2);
+                };
+                let Some(exe) = normalize_exe_name(raw_exe) else {
+                    err_line(&format!("Invalid executable name '{raw_exe}'"));
+                    return Some(2);
+                };
+                let before = cfg.profiles.len();
+                cfg.profiles.retain(|p| p.exe != exe);
+                if cfg.profiles.len() == before {
+                    err_line(&format!("Profile not found: {exe}"));
+                    return Some(1);
+                }
+                if let Err(e) = cfg.save() {
+                    err_line(&e);
+                    return Some(1);
+                }
+                out_line(&format!("Profile removed: {exe}"));
+                return Some(0);
+            }
+            "clear" => {
+                cfg.profiles.clear();
+                if let Err(e) = cfg.save() {
+                    err_line(&e);
+                    return Some(1);
+                }
+                out_line("All profiles cleared.");
+                return Some(0);
+            }
+            _ => {
+                err_line("Usage: --profile list | add <name> <exe> <mode> [hz] | remove <exe> | clear");
+                return Some(2);
+            }
+        }
     }
 
     if args.iter().any(|a| a == "--gpu-procs") {

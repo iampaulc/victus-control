@@ -74,6 +74,7 @@ pub struct Strings {
     pub opt_admin_autostart: &'static str,
     pub opt_minimize_to_tray: &'static str,
     pub opt_hotkey: &'static str,
+    pub opt_auto_profiles: &'static str,
     pub btn_hide_tray: &'static str,
 
     pub fan_cpu_label: &'static str,
@@ -164,6 +165,7 @@ const FR: Strings = Strings {
     opt_admin_autostart: "Lancer en admin au démarrage",
     opt_minimize_to_tray: "Réduire dans la zone de notification",
     opt_hotkey: "Raccourci Ctrl+Alt+V",
+    opt_auto_profiles: "Profils auto par jeu",
     btn_hide_tray: "Réduire",
 
     fan_cpu_label: "Fan CPU",
@@ -254,6 +256,7 @@ const EN: Strings = Strings {
     opt_admin_autostart: "Launch as admin at startup",
     opt_minimize_to_tray: "Minimize to system tray",
     opt_hotkey: "Hotkey Ctrl+Alt+V",
+    opt_auto_profiles: "Auto game profiles",
     btn_hide_tray: "Minimize",
 
     fan_cpu_label: "CPU Fan",
