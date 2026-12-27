@@ -44,19 +44,40 @@ jobs:
           }
       - name: Build release binary
         run: cargo build --release --locked
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            $isccPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          } else {
+            $isccPath = $iscc.Source
+          }
+          $ico = (Get-ChildItem "target/release/build" -Filter "victus_control.ico" -Recurse | Select-Object -First 1).FullName
+          & $isccPath "/DMyAppVersion=$ver" "/DMyIconPath=$ico" "installer/VictusControl.iss"
       - name: Stage release artifacts
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = "dist/VictusControl-$tag-x64.exe"
-          Copy-Item "target/release/VictusControl.exe" $exe
-          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
-          "$hash  VictusControl-$tag-x64.exe" | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
+          $setup = "dist/VictusControl-Setup-$tag-x64.exe"
+          Copy-Item "target/release/VictusControl.exe" $exe -Force
+          $lines = @()
+          foreach ($f in @($exe, $setup)) {
+            $name = Split-Path $f -Leaf
+            $hash = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower()
+            $lines += "$hash  $name"
+          }
+          $lines | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
       - name: Upload GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/VictusControl-${{ github.ref_name }}-x64.exe
+            dist/VictusControl-Setup-${{ github.ref_name }}-x64.exe
             dist/SHA256SUMS.txt
           generate_release_notes: true

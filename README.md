@@ -58,6 +58,13 @@ VictusControl.exe --minimized
 VictusControl.exe --version
 ```
 
+## Install
+
+- **Installer (recommended)**: download `VictusControl-Setup-v1.0.0-x64.exe` from [Releases](https://github.com/iampaulc/victus-control/releases/latest) (per-user by default, no forced UAC, Start Menu shortcut, optional Desktop shortcut & autostart, clean uninstaller).
+  - Silent install: `VictusControl-Setup-v1.0.0-x64.exe /VERYSILENT /NORESTART`
+  - All-users install: `VictusControl-Setup-v1.0.0-x64.exe /ALLUSERS`
+- **Portable**: download `VictusControl-v1.0.0-x64.exe` and run it directly.
+
 ## Build & CI
 
 Requires Rust (MSVC toolchain on Windows):

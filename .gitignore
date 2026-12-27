@@ -1,5 +1,6 @@
 /target
 /backup
+/dist
 *.exe
 *.bak
 *.pdb
