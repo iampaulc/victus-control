@@ -1,0 +1,369 @@
+use crate::autostart::{is_autostart_enabled, set_autostart};
+use crate::config::{config_path, AppConfig};
+use crate::display::{current_refresh_hz, set_refresh_hz, supported_refresh_hz};
+use crate::hardware::{detect_hardware, HardwareInfo};
+use crate::i18n::{strings, Lang};
+use crate::power::{apply_mode, mode_label, read_power_state, PowerMode};
+use crate::telemetry::{GpuState, TelemetrySampler};
+use serde::Serialize;
+use std::io::Write;
+use windows::Win32::System::Console::{
+    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+};
+
+#[derive(Serialize)]
+struct StatusReport {
+    version: &'static str,
+    power: crate::power::PowerState,
+    refresh_hz: Option<u32>,
+    supported_refresh_hz: Vec<u32>,
+    autostart: bool,
+    config_path: String,
+    telemetry: crate::telemetry::TelemetrySnapshot,
+}
+
+#[derive(Serialize)]
+struct InfoReport {
+    version: &'static str,
+    hardware: HardwareInfo,
+    refresh_hz: Option<u32>,
+    supported_refresh_hz: Vec<u32>,
+}
+
+fn attach_parent_console_if_needed() {
+    unsafe {
+        if let Ok(h) = GetStdHandle(STD_OUTPUT_HANDLE) {
+            if !h.is_invalid() && !h.0.is_null() {
+                return;
+            }
+        }
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn print_help() {
+    println!("VictusControl v{} — Universal safe power utility for HP Victus/Omen & Windows", env!("CARGO_PKG_VERSION"));
+    println!("Usage:");
+    println!("  VictusControl.exe                                 Launch GUI");
+    println!("  VictusControl.exe --minimized                     Start minimized to tray");
+    println!("  VictusControl.exe --mode <quiet|balanced|perf>    Switch power profile");
+    println!("  VictusControl.exe --refresh <hz>                  Switch primary display refresh rate");
+    println!("  VictusControl.exe --status [--json]               Show current state & telemetry");
+    println!("  VictusControl.exe --info [--json]                 Show detected hardware info");
+    println!("  VictusControl.exe --autostart <on|off>            Toggle startup Run key");
+    println!("  VictusControl.exe --lang <auto|fr|en>             Set UI language");
+    println!("  VictusControl.exe --version                       Print version");
+    println!("  VictusControl.exe --help                          Show this help");
+}
+
+pub fn has_minimized_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--minimized" || a == "-m")
+}
+
+/// Handles CLI flags if present. Returns `Some(exit_code)` to exit immediately,
+/// or `None` to proceed with launching the GUI.
+pub fn handle_cli(args: &[String]) -> Option<i32> {
+    if args.is_empty() {
+        return None;
+    }
+
+    let wants_cli = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--mode"
+                | "--status"
+                | "--info"
+                | "--refresh"
+                | "--autostart"
+                | "--lang"
+                | "--version"
+                | "-V"
+                | "--help"
+                | "-h"
+                | "--json"
+        )
+    });
+    if !wants_cli {
+        return None;
+    }
+
+    attach_parent_console_if_needed();
+    let wants_json = args.iter().any(|a| a == "--json");
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("VictusControl {}", env!("CARGO_PKG_VERSION"));
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--lang") {
+        let Some(raw) = args.get(pos + 1) else {
+            eprintln!("Usage: --lang auto | fr | en");
+            return Some(2);
+        };
+        let normalized = raw.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "auto" | "fr" | "en") {
+            eprintln!("Invalid language '{raw}' (expected: auto, fr, en)");
+            return Some(2);
+        }
+        let mut cfg = AppConfig::load();
+        cfg.language = normalized.clone();
+        if let Err(e) = cfg.save() {
+            eprintln!("{e}");
+            return Some(1);
+        }
+        println!("Language: {normalized}");
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--refresh") {
+        let Some(raw) = args.get(pos + 1) else {
+            eprintln!("Usage: --refresh <hz>");
+            return Some(2);
+        };
+        let Ok(hz) = raw.parse::<u32>() else {
+            eprintln!("Invalid refresh rate '{raw}'");
+            return Some(2);
+        };
+        match set_refresh_hz(hz) {
+            Ok(()) => {
+                println!("Refresh rate: {hz} Hz");
+                let _ = std::io::stdout().flush();
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return Some(1);
+            }
+        }
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--mode") {
+        let Some(raw) = args.get(pos + 1) else {
+            eprintln!("Usage: --mode quiet | balanced | perf");
+            return Some(2);
+        };
+        let Some(mode) = PowerMode::from_str_loose(raw) else {
+            eprintln!("Unknown mode '{raw}' (expected: quiet, balanced, perf)");
+            return Some(2);
+        };
+        match apply_mode(mode) {
+            Ok(msg) => {
+                if wants_json {
+                    match read_power_state() {
+                        Ok(state) => println!(
+                            "{}",
+                            serde_json::to_string_pretty(&state).unwrap_or_default()
+                        ),
+                        Err(e) => println!("{{\"ok\":true,\"message\":\"{msg}\",\"warn\":\"{e}\"}}"),
+                    }
+                } else {
+                    println!("{msg}");
+                }
+                let _ = std::io::stdout().flush();
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return Some(1);
+            }
+        }
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--autostart") {
+        let Some(raw) = args.get(pos + 1) else {
+            eprintln!("Usage: --autostart on | off");
+            return Some(2);
+        };
+        let enabled = match raw.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "oui" => true,
+            "off" | "false" | "0" | "non" => false,
+            _ => {
+                eprintln!("Invalid value '{raw}' (expected: on | off)");
+                return Some(2);
+            }
+        };
+        match set_autostart(enabled) {
+            Ok(()) => {
+                let s = strings(Lang::resolve(&AppConfig::load().language));
+                println!(
+                    "Autostart: {}",
+                    if enabled {
+                        s.msg_autostart_on
+                    } else {
+                        s.msg_autostart_off
+                    }
+                );
+                let _ = std::io::stdout().flush();
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return Some(1);
+            }
+        }
+    }
+
+    if args.iter().any(|a| a == "--info") {
+        let hardware = detect_hardware();
+        let refresh_hz = current_refresh_hz();
+        let supported = supported_refresh_hz();
+        if wants_json {
+            let report = InfoReport {
+                version: env!("CARGO_PKG_VERSION"),
+                hardware,
+                refresh_hz,
+                supported_refresh_hz: supported,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        } else {
+            println!("VictusControl v{}", env!("CARGO_PKG_VERSION"));
+            println!("Model     : {} ({})", hardware.model, hardware.manufacturer);
+            println!("Board     : {}", hardware.board_id);
+            println!("BIOS      : {} ({})", hardware.bios_version, hardware.bios_date);
+            println!("CPU       : {}", hardware.cpu_name);
+            println!(
+                "dGPU      : {}",
+                hardware.gpu_name.as_deref().unwrap_or("—")
+            );
+            println!(
+                "iGPU      : {}",
+                hardware.igpu_name.as_deref().unwrap_or("—")
+            );
+            println!("RAM       : {:.1} Go", hardware.ram_total_gb);
+            println!(
+                "Refresh   : {} Hz (supported: {:?})",
+                refresh_hz.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+                supported
+            );
+            println!(
+                "NVIDIA ID : {}",
+                hardware.nvidia_pci_instance.as_deref().unwrap_or("—")
+            );
+        }
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if args.iter().any(|a| a == "--status") {
+        let power = match read_power_state() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                return Some(1);
+            }
+        };
+        let mut sampler = TelemetrySampler::new();
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let telemetry = sampler.sample();
+        let autostart = is_autostart_enabled();
+        let cfg = AppConfig::load();
+        let lang = Lang::resolve(&cfg.language);
+        let cfg_path = config_path().display().to_string();
+        let refresh_hz = current_refresh_hz();
+        let supported = supported_refresh_hz();
+
+        if wants_json {
+            let report = StatusReport {
+                version: env!("CARGO_PKG_VERSION"),
+                power,
+                refresh_hz,
+                supported_refresh_hz: supported,
+                autostart,
+                config_path: cfg_path,
+                telemetry,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        } else {
+            let s = strings(lang);
+            println!(
+                "Mode            : {} ({})",
+                mode_label(power.detected_mode, lang),
+                power.detected_mode.as_id()
+            );
+            println!("Scheme GUID     : {}", power.active_scheme_guid);
+            println!(
+                "CPU max AC/DC   : {} % / {} %",
+                power.ac_max_cpu_pct, power.dc_max_cpu_pct
+            );
+            println!(
+                "Boost AC/DC     : {} / {}",
+                power.ac_boost_mode, power.dc_boost_mode
+            );
+            println!(
+                "Refresh         : {} Hz",
+                refresh_hz.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+            );
+            println!(
+                "Autostart       : {}",
+                if autostart {
+                    s.msg_autostart_on
+                } else {
+                    s.msg_autostart_off
+                }
+            );
+            println!("Config          : {cfg_path}");
+            println!(
+                "CPU             : {} % | {} MHz",
+                telemetry
+                    .cpu_pct
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "—".into()),
+                telemetry
+                    .cpu_mhz
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+            );
+            println!(
+                "RAM             : {:.1} / {:.1} Go",
+                telemetry.ram_used_gb, telemetry.ram_total_gb
+            );
+            match telemetry.gpu_state {
+                GpuState::SleepingD3 => println!("GPU             : {}", s.gpu_sleeping_d3),
+                GpuState::Active {
+                    temp_c,
+                    power_w,
+                    util_pct,
+                    mem_used_mb,
+                    mem_total_mb,
+                } => println!(
+                    "GPU             : {} °C | {} W | {} % | {}/{} MiB",
+                    temp_c
+                        .map(|v| format!("{v:.0}"))
+                        .unwrap_or_else(|| "—".into()),
+                    power_w
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "—".into()),
+                    util_pct
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "—".into()),
+                    mem_used_mb
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "—".into()),
+                    mem_total_mb
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "—".into()),
+                ),
+                GpuState::Unavailable => println!("GPU             : {}", s.gpu_unavailable),
+            }
+            println!("Safety          : {}", s.msg_safety_note);
+        }
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    None
+}

@@ -1,0 +1,8 @@
+/target
+/backup
+*.exe
+*.bak
+*.pdb
+*.tmp
+*.log
+SHA256SUMS.txt
