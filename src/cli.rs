@@ -1,10 +1,13 @@
 use crate::autostart::{is_autostart_enabled, set_autostart};
 use crate::config::{config_path, AppConfig};
 use crate::display::{current_refresh_hz, set_refresh_hz, supported_refresh_hz};
+use crate::gpu_wake::{inspect_gpu_processes, GpuWakeReport};
 use crate::hardware::{detect_hardware, HardwareInfo};
-use crate::hp_wmi::{is_elevated, HpWmiClient, HpWmiStatus, ThermalPolicy};
+use crate::hp_wmi::{is_elevated, probe_wmi_report, HpWmiClient, HpWmiStatus, ThermalPolicy};
 use crate::i18n::{strings, Lang};
+use crate::omen_key::OmenKeyAction;
 use crate::power::{apply_mode, mode_label, read_power_state, PowerMode};
+use crate::ryzen::{detect_ryzenadj, preset_mw};
 use crate::telemetry::{GpuState, TelemetrySampler};
 use crate::update::check_latest_release;
 use serde::Serialize;
@@ -52,6 +55,22 @@ struct FanStatusReport {
     max_safe_fan_pct: u8,
 }
 
+#[derive(Serialize)]
+struct RyzenStatusReport {
+    installed: bool,
+    path: Option<String>,
+    enabled: bool,
+    elevated: bool,
+    presets_mw: RyzenPresets,
+}
+
+#[derive(Serialize)]
+struct RyzenPresets {
+    quiet: (u32, u32, u32),
+    balanced: (u32, u32, u32),
+    perf: (u32, u32, u32),
+}
+
 fn attach_parent_console_if_needed() {
     unsafe {
         if let Ok(h) = GetStdHandle(STD_OUTPUT_HANDLE) {
@@ -74,6 +93,10 @@ fn print_help() {
     println!("  VictusControl.exe --tab <control|fans|system>     Open specific tab");
     println!("  VictusControl.exe --mode <quiet|balanced|perf>    Switch power profile");
     println!("  VictusControl.exe --refresh <hz>                  Switch display refresh rate");
+    println!("  VictusControl.exe --omen-key <off|toggle|mode|hz> Configure OMEN key action");
+    println!("  VictusControl.exe --probe-wmi [--json]            Read-only HP WMI diagnostic");
+    println!("  VictusControl.exe --gpu-procs [--json]            Show processes waking dGPU");
+    println!("  VictusControl.exe --ryzen-status [--json]         Show optional RyzenAdj status");
     println!("  VictusControl.exe --fan-status [--json]           Show HP WMI fan/temp status");
     println!("  VictusControl.exe --fan-policy <cool|auto|perf>   Set BIOS thermal policy (Admin)");
     println!("  VictusControl.exe --fan-curve <on|off>            Enable/disable custom fan curve");
@@ -115,6 +138,10 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
                 | "--status"
                 | "--info"
                 | "--refresh"
+                | "--omen-key"
+                | "--probe-wmi"
+                | "--gpu-procs"
+                | "--ryzen-status"
                 | "--autostart"
                 | "--lang"
                 | "--fan-status"
@@ -143,6 +170,129 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("VictusControl {}", env!("CARGO_PKG_VERSION"));
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if args.iter().any(|a| a == "--probe-wmi") {
+        let report = probe_wmi_report();
+        if wants_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        } else {
+            println!("VictusControl v{} — Read-Only HP WMI Probe", report.version);
+            println!("Elevated        : {}", report.elevated);
+            println!("Model           : {} ({})", report.model, report.manufacturer);
+            println!("Board / BIOS    : {} / {}", report.board_id, report.bios_version);
+            println!("CPU             : {}", report.cpu_name);
+            println!("WMI status      : {:?}", report.wmi_status);
+            println!("HP_BIOSEvent    : {}", report.hp_bios_event_schema);
+            for c in [
+                &report.cmd_0x2d_victus_s_rpm,
+                &report.cmd_0x2f_fan_table,
+                &report.cmd_0x11_legacy_fan,
+            ] {
+                println!(
+                    "Cmd {:<12}: ok={} rc={:?} hex={} err={}",
+                    c.command,
+                    c.ok,
+                    c.return_code,
+                    c.raw_hex.as_deref().unwrap_or("—"),
+                    c.error.as_deref().unwrap_or("—")
+                );
+            }
+            println!(
+                "ACPI temp       : {} {}",
+                report
+                    .acpi_temp_c
+                    .map(|v| format!("{v:.1} °C"))
+                    .unwrap_or_else(|| "—".into()),
+                report.acpi_temp_error.as_deref().unwrap_or("")
+            );
+        }
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if args.iter().any(|a| a == "--gpu-procs") {
+        let report = inspect_gpu_processes();
+        if wants_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        } else {
+            match report {
+                GpuWakeReport::SleepingD3 => println!("GPU: Sleeping (D3) — 0 active processes"),
+                GpuWakeReport::Unavailable => println!("GPU: Unavailable"),
+                GpuWakeReport::Active { processes } => {
+                    if processes.is_empty() {
+                        println!("GPU: Active (D0) — no reported processes");
+                    } else {
+                        for p in processes {
+                            let mem = p
+                                .mem_mb
+                                .map(|m| format!("{m} MiB"))
+                                .unwrap_or_else(|| "—".into());
+                            println!("  PID {:<6} {:<30} {mem}", p.pid, p.name);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if args.iter().any(|a| a == "--ryzen-status") {
+        let cfg = AppConfig::load();
+        let path = detect_ryzenadj();
+        let report = RyzenStatusReport {
+            installed: path.is_some(),
+            path: path.map(|p| p.display().to_string()),
+            enabled: cfg.ryzen_limits_enabled,
+            elevated: is_elevated(),
+            presets_mw: RyzenPresets {
+                quiet: preset_mw(PowerMode::Silence),
+                balanced: preset_mw(PowerMode::Balanced),
+                perf: preset_mw(PowerMode::PerfMax),
+            },
+        };
+        if wants_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        } else {
+            println!("RyzenAdj installed : {}", report.installed);
+            println!("Path               : {}", report.path.as_deref().unwrap_or("—"));
+            println!("Enabled in config  : {}", report.enabled);
+            println!("Elevated           : {}", report.elevated);
+            println!("Presets (mW)       : quiet={:?} balanced={:?} perf={:?}",
+                report.presets_mw.quiet, report.presets_mw.balanced, report.presets_mw.perf);
+        }
+        let _ = std::io::stdout().flush();
+        return Some(0);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--omen-key") {
+        let Some(raw) = args.get(pos + 1) else {
+            eprintln!("Usage: --omen-key off | toggle | mode | hz");
+            return Some(2);
+        };
+        let Some(action) = OmenKeyAction::from_str_loose(raw) else {
+            eprintln!("Invalid OMEN key action '{raw}' (expected: off, toggle, mode, hz)");
+            return Some(2);
+        };
+        let mut cfg = AppConfig::load();
+        cfg.omen_key_action = action;
+        if let Err(e) = cfg.save() {
+            eprintln!("{e}");
+            return Some(1);
+        }
+        println!("OMEN key action: {}", action.as_id());
         let _ = std::io::stdout().flush();
         return Some(0);
     }

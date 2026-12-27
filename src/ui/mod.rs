@@ -2,21 +2,27 @@ mod render;
 mod theme;
 mod tray;
 
+use crate::autostart::{is_admin_autostart_enabled, set_admin_autostart};
 use crate::cli::InitialTab;
 use crate::display::{current_refresh_hz, set_refresh_hz, supported_refresh_hz};
 use crate::fan_curve::{
     evaluate_curve, sanitize_points, should_handoff_to_auto, FanCurveConfig, FanCurvePoint,
 };
+use crate::gpu_wake::{inspect_gpu_processes, GpuWakeReport};
 use crate::hardware::{detect_hardware, read_power_status, HardwareInfo};
-use crate::hp_wmi::{is_elevated, relaunch_as_admin, HpWmiClient, HpWmiStatus, ThermalPolicy};
+use crate::hp_wmi::{
+    is_elevated, relaunch_as_admin, write_wmi_probe_temp, HpWmiClient, HpWmiStatus, ThermalPolicy,
+};
 use crate::i18n::{strings, Lang};
+use crate::omen_key::{install_hook, uninstall_hook, OmenKeyAction};
 use crate::power::{
     apply_mode, detect_current_mode, handle_power_source_change, mode_label, read_power_state,
     PowerMode, PowerState,
 };
+use crate::ryzen::{apply_apu_limits, detect_ryzenadj};
 use crate::ui::render::{RenderState, Renderer, UpdateUiState};
 use crate::ui::theme::{
-    colorref, hit_test, x_to_temp, y_to_pct, ActiveTab, FanPolicyUi, HitTarget, OptionKey,
+    colorref, hit_test, x_to_temp, y_to_pct, ActiveTab, FanPolicyUi, HitCtx, HitTarget, OptionKey,
     WIN_HEIGHT, WIN_WIDTH,
 };
 use crate::ui::tray::{
@@ -68,6 +74,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_UPDATE_RESULT: u32 = 0x8002; // WM_APP + 2
+const WM_OMEN_KEY: u32 = 0x8003; // WM_APP + 3
 
 const TIMER_TELEMETRY: usize = 1;
 const TIMER_INITIAL_SAMPLE: usize = 2;
@@ -101,6 +108,7 @@ struct AppState {
     tab: ActiveTab,
     active_mode: PowerMode,
     autostart: bool,
+    admin_autostart: bool,
     is_elevated: bool,
     wmi: Option<HpWmiClient>,
     wmi_status: HpWmiStatus,
@@ -109,6 +117,8 @@ struct AppState {
     dragging_point: Option<usize>,
     last_curve_pct: u8,
     last_curve_temp: f32,
+    ryzen_detected: bool,
+    diag_msg: Option<(String, bool)>,
     update_state: UpdateUiState,
     update_url: Option<String>,
     update_rx: Option<Receiver<Result<UpdateInfo, String>>>,
@@ -130,6 +140,7 @@ struct DeferredActions {
     start_status_timer: bool,
     stop_status_timer: bool,
     sync_curve_timer: Option<bool>,
+    sync_omen_hook: Option<bool>,
     show_window: bool,
     hide_window: bool,
     trim_working_set: bool,
@@ -144,6 +155,20 @@ thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
 }
 
+fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut opt) => opt.as_mut().map(f),
+        Err(_) => None,
+    })
+}
+
+fn with_app_ref<R>(f: impl FnOnce(&AppState) -> R) -> Option<R> {
+    APP.with(|cell| match cell.try_borrow() {
+        Ok(opt) => opt.as_ref().map(f),
+        Err(_) => None,
+    })
+}
+
 fn can_control_fans(status: HpWmiStatus) -> bool {
     matches!(status, HpWmiStatus::Ready { has_fan_control: true, .. })
 }
@@ -152,11 +177,31 @@ fn can_set_policy(status: HpWmiStatus) -> bool {
     matches!(status, HpWmiStatus::Ready { has_thermal_policy: true, .. })
 }
 
+fn make_hit_ctx(s: &AppState) -> HitCtx<'_> {
+    HitCtx {
+        tab: s.tab,
+        supported_hz: &s.supported_hz,
+        is_elevated: s.is_elevated,
+        has_policy: can_set_policy(s.wmi_status),
+        has_fan_ctrl: can_control_fans(s.wmi_status),
+        ryzen_detected: s.ryzen_detected,
+        curve_points: &s.curve_points,
+    }
+}
+
 unsafe fn set_hotkey(hwnd: HWND, enable: bool) {
     let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
     if enable {
         let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
         let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods, HOTKEY_VK_V);
+    }
+}
+
+unsafe fn sync_omen_hook(hwnd: HWND, enable: bool) {
+    if enable {
+        let _ = install_hook(hwnd.0 as isize, WM_OMEN_KEY);
+    } else {
+        uninstall_hook();
     }
 }
 
@@ -175,6 +220,9 @@ unsafe fn execute_actions(hwnd: HWND, actions: DeferredActions) {
     }
     if let Some(enable) = actions.sync_hotkey {
         set_hotkey(hwnd, enable);
+    }
+    if let Some(enable) = actions.sync_omen_hook {
+        sync_omen_hook(hwnd, enable);
     }
     if actions.stop_timers {
         let _ = KillTimer(hwnd, TIMER_INITIAL_SAMPLE);
@@ -196,13 +244,9 @@ unsafe fn execute_actions(hwnd: HWND, actions: DeferredActions) {
         let _ = GetClientRect(hwnd, &mut rc);
         let cw = (rc.right - rc.left).max(0) as u32;
         let ch = (rc.bottom - rc.top).max(0) as u32;
-        APP.with(|cell| {
-            if let Ok(mut opt) = cell.try_borrow_mut() {
-                if let Some(s) = opt.as_mut() {
-                    if let Some(r) = s.renderer.as_mut() {
-                        r.set_dpi(dpi, cw, ch);
-                    }
-                }
+        with_app(|s| {
+            if let Some(r) = s.renderer.as_mut() {
+                r.set_dpi(dpi, cw, ch);
             }
         });
     }
@@ -335,7 +379,6 @@ fn pause_state(s: &mut AppState, actions: &mut DeferredActions) {
     s.sampler.pause();
     s.renderer = None;
     actions.stop_timers = true;
-    // Keep 3s fan-curve tick ONLY when user explicitly opted into an active custom curve.
     let keep_curve = s.config.fan_curve.enabled && can_control_fans(s.wmi_status);
     if !keep_curve {
         actions.sync_curve_timer = Some(false);
@@ -354,6 +397,7 @@ fn restore_auto_if_active(s: &mut AppState) {
 
 fn prepare_show(s: &mut AppState, actions: &mut DeferredActions) {
     s.autostart = is_autostart_enabled();
+    s.admin_autostart = is_admin_autostart_enabled();
     s.active_mode = detect_current_mode();
     s.power_state = fallback_power_state(s.active_mode);
     s.current_hz = current_refresh_hz();
@@ -405,8 +449,10 @@ fn switch_mode(s: &mut AppState, mode: PowerMode, actions: &mut DeferredActions)
                     }
                 }
             }
-            let msg = format!("{} · {} ms", mode_label(mode, s.lang), ms);
-            set_status(s, msg, false, actions);
+            if s.config.ryzen_limits_enabled {
+                let _ = apply_apu_limits(mode, &s.config);
+            }
+            set_status(s, format!("{} · {} ms", mode_label(mode, s.lang), ms), false, actions);
         }
         Err(e) => set_status(s, e, true, actions),
     }
@@ -419,6 +465,45 @@ fn switch_refresh(s: &mut AppState, hz: u32, actions: &mut DeferredActions) {
             set_status(s, format!("{} Hz", hz), false, actions);
         }
         Err(e) => set_status(s, e, true, actions),
+    }
+}
+
+fn switch_omen_action(s: &mut AppState, action: OmenKeyAction, actions: &mut DeferredActions) {
+    if s.config.omen_key_action == action {
+        return;
+    }
+    s.config.omen_key_action = action;
+    let _ = s.config.save();
+    actions.sync_omen_hook = Some(action != OmenKeyAction::Disabled);
+    actions.repaint = true;
+}
+
+fn handle_omen_key(s: &mut AppState, actions: &mut DeferredActions) {
+    match s.config.omen_key_action {
+        OmenKeyAction::Disabled => {}
+        OmenKeyAction::ToggleWindow => {
+            if s.visible {
+                prepare_hide(s, actions);
+            } else {
+                prepare_show(s, actions);
+            }
+        }
+        OmenKeyAction::CycleMode => {
+            let next = match s.active_mode {
+                PowerMode::Silence => PowerMode::Balanced,
+                PowerMode::Balanced => PowerMode::PerfMax,
+                PowerMode::PerfMax => PowerMode::Silence,
+            };
+            switch_mode(s, next, actions);
+        }
+        OmenKeyAction::ToggleRefresh => {
+            if s.supported_hz.len() >= 2 {
+                let cur = s.current_hz.unwrap_or(s.supported_hz[0]);
+                let idx = s.supported_hz.iter().position(|&h| h == cur).unwrap_or(0);
+                let next_hz = s.supported_hz[(idx + 1) % s.supported_hz.len()];
+                switch_refresh(s, next_hz, actions);
+            }
+        }
     }
 }
 
@@ -505,7 +590,42 @@ fn tick_fan_curve(s: &mut AppState) {
             s.last_curve_pct = target;
             s.last_curve_temp = temp;
         }
+    } else if wmi.needs_keepalive() {
+        let _ = wmi.keep_alive_tick(target, target);
     }
+}
+
+fn run_gpu_wake_check(s: &mut AppState, actions: &mut DeferredActions) {
+    let t = strings(s.lang);
+    let report = inspect_gpu_processes();
+    let msg = match report {
+        GpuWakeReport::SleepingD3 => t.gpu_sleeping_d3.to_string(),
+        GpuWakeReport::Unavailable => t.gpu_unavailable.to_string(),
+        GpuWakeReport::Active { processes } if processes.is_empty() => t.gpu_wake_none.to_string(),
+        GpuWakeReport::Active { processes } => {
+            let unit = if s.lang == Lang::Fr { "Mo" } else { "MB" };
+            processes
+                .iter()
+                .take(2)
+                .map(|p| match p.mem_mb {
+                    Some(m) => format!("{} ({} {})", p.name, m, unit),
+                    None => p.name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    s.diag_msg = Some((msg, false));
+    actions.repaint = true;
+}
+
+fn run_wmi_diag(s: &mut AppState, actions: &mut DeferredActions) {
+    let t = strings(s.lang);
+    match write_wmi_probe_temp() {
+        Ok(_) => s.diag_msg = Some((t.wmi_diag_saved.to_string(), false)),
+        Err(e) => s.diag_msg = Some((e, true)),
+    }
+    actions.repaint = true;
 }
 
 fn trigger_update_check(s: &mut AppState, actions: &mut DeferredActions) {
@@ -551,9 +671,27 @@ fn toggle_option(s: &mut AppState, key: OptionKey, actions: &mut DeferredActions
             match set_autostart(next) {
                 Ok(()) => {
                     s.autostart = next;
+                    if next {
+                        s.admin_autostart = false;
+                    }
                     let t = strings(s.lang);
                     let suffix = if next { t.msg_autostart_on } else { t.msg_autostart_off };
                     set_status(s, format!("{} {}", t.opt_autostart, suffix), false, actions);
+                }
+                Err(e) => set_status(s, e, true, actions),
+            }
+        }
+        OptionKey::AdminAutostart => {
+            let next = !s.admin_autostart;
+            match set_admin_autostart(next) {
+                Ok(()) => {
+                    s.admin_autostart = next;
+                    if next {
+                        s.autostart = false;
+                    }
+                    let t = strings(s.lang);
+                    let suffix = if next { t.msg_autostart_on } else { t.msg_autostart_off };
+                    set_status(s, format!("{} {}", t.opt_admin_autostart, suffix), false, actions);
                 }
                 Err(e) => set_status(s, e, true, actions),
             }
@@ -585,6 +723,7 @@ unsafe fn paint(s: &mut AppState) {
     let h = (rc.bottom - rc.top).max(0) as u32;
 
     let status_ref = s.status_msg.as_ref().map(|(msg, e)| (msg.as_str(), *e));
+    let diag_ref = s.diag_msg.as_ref().map(|(msg, e)| (msg.as_str(), *e));
     let rs = RenderState {
         tab: s.tab,
         lang: s.lang,
@@ -593,11 +732,13 @@ unsafe fn paint(s: &mut AppState) {
         power_state: &s.power_state,
         supported_hz: &s.supported_hz,
         current_hz: s.current_hz,
+        omen_action: s.config.omen_key_action,
         snapshot: &s.snapshot,
         has_sample: s.has_sample,
         auto_power: s.config.auto_switch_on_power,
         auto_refresh: s.config.auto_refresh_on_power,
         autostart: s.autostart,
+        admin_autostart: s.admin_autostart,
         minimize_to_tray: s.config.minimize_to_tray,
         global_hotkey: s.config.global_hotkey,
         wmi_status: s.wmi_status,
@@ -606,6 +747,9 @@ unsafe fn paint(s: &mut AppState) {
         fan_curve_enabled: s.config.fan_curve.enabled,
         fan_curve_points: &s.curve_points,
         dragging_point: s.dragging_point,
+        ryzen_detected: s.ryzen_detected,
+        ryzen_enabled: s.config.ryzen_limits_enabled,
+        diag_msg: diag_ref,
         update_state: &s.update_state,
         hover: s.hover,
         pressed: s.pressed,
@@ -617,33 +761,14 @@ unsafe fn paint(s: &mut AppState) {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let (taskbar_msg, show_msg) = APP.with(|cell| {
-        if let Ok(opt) = cell.try_borrow() {
-            if let Some(s) = opt.as_ref() {
-                return (s.msg_taskbar_created, s.msg_show_existing);
-            }
-        }
-        (0, 0)
-    });
+    let (taskbar_msg, show_msg) = with_app_ref(|s| (s.msg_taskbar_created, s.msg_show_existing)).unwrap_or((0, 0));
     if taskbar_msg != 0 && msg == taskbar_msg {
-        APP.with(|cell| {
-            if let Ok(mut opt) = cell.try_borrow_mut() {
-                if let Some(s) = opt.as_mut() {
-                    s.tray.re_add(s.active_mode, s.lang);
-                }
-            }
-        });
+        with_app(|s| s.tray.re_add(s.active_mode, s.lang));
         return LRESULT(0);
     }
     if show_msg != 0 && msg == show_msg {
         let mut actions = DeferredActions::default();
-        APP.with(|cell| {
-            if let Ok(mut opt) = cell.try_borrow_mut() {
-                if let Some(s) = opt.as_mut() {
-                    prepare_show(s, &mut actions);
-                }
-            }
-        });
+        with_app(|s| prepare_show(s, &mut actions));
         execute_actions(hwnd, actions);
         return LRESULT(0);
     }
@@ -652,13 +777,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_ERASEBKGND => LRESULT(1),
 
         WM_PAINT => {
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        if s.visible {
-                            paint(s);
-                        }
-                    }
+            with_app(|s| {
+                if s.visible {
+                    paint(s);
                 }
             });
             let _ = ValidateRect(hwnd, None);
@@ -667,31 +788,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         WM_UPDATE_RESULT => {
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        if let Some(rx) = s.update_rx.take() {
-                            match rx.try_recv() {
-                                Ok(Ok(info)) => {
-                                    if info.has_update {
-                                        s.update_url = Some(info.release_url);
-                                        s.update_state = UpdateUiState::Available {
-                                            version: info.latest_version,
-                                        };
-                                    } else {
-                                        s.update_url = None;
-                                        s.update_state = UpdateUiState::UpToDate;
-                                    }
-                                }
-                                _ => {
-                                    s.update_url = None;
-                                    s.update_state = UpdateUiState::Error;
-                                }
-                            }
-                            if s.visible {
-                                actions.repaint = true;
+            with_app(|s| {
+                if let Some(rx) = s.update_rx.take() {
+                    match rx.try_recv() {
+                        Ok(Ok(info)) => {
+                            if info.has_update {
+                                s.update_url = Some(info.release_url);
+                                s.update_state = UpdateUiState::Available { version: info.latest_version };
+                            } else {
+                                s.update_url = None;
+                                s.update_state = UpdateUiState::UpToDate;
                             }
                         }
+                        _ => {
+                            s.update_url = None;
+                            s.update_state = UpdateUiState::Error;
+                        }
+                    }
+                    if s.visible {
+                        actions.repaint = true;
                     }
                 }
             });
@@ -699,38 +814,41 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
 
+        WM_OMEN_KEY => {
+            let mut actions = DeferredActions::default();
+            with_app(|s| handle_omen_key(s, &mut actions));
+            execute_actions(hwnd, actions);
+            LRESULT(0)
+        }
+
         WM_POWERBROADCAST => {
             let ev = wparam.0 as u32;
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        if ev == PBT_APMPOWERSTATUSCHANGE {
-                            let ps = read_power_status();
-                            let source = ps.source;
-                            s.snapshot.power_status = ps;
-                            if let Some(summary) = handle_power_source_change(source, &s.config) {
-                                s.active_mode = detect_current_mode();
-                                s.power_state = fallback_power_state(s.active_mode);
-                                s.current_hz = current_refresh_hz();
-                                s.tray.update_tooltip(s.active_mode, s.lang);
-                                set_status(s, summary, false, &mut actions);
-                            } else if s.visible {
-                                actions.repaint = true;
-                            }
-                        } else if ev == PBT_APMSUSPEND {
-                            restore_auto_if_active(s);
-                            actions.sync_curve_timer = Some(false);
-                        } else if ev == PBT_APMRESUMEAUTOMATIC {
-                            if s.config.fan_curve.enabled && can_control_fans(s.wmi_status) {
-                                actions.sync_curve_timer = Some(true);
-                            }
-                            s.active_mode = detect_current_mode();
-                            s.power_state = fallback_power_state(s.active_mode);
-                            if s.visible {
-                                actions.repaint = true;
-                            }
-                        }
+            with_app(|s| {
+                if ev == PBT_APMPOWERSTATUSCHANGE {
+                    let ps = read_power_status();
+                    let source = ps.source;
+                    s.snapshot.power_status = ps;
+                    if let Some(summary) = handle_power_source_change(source, &s.config) {
+                        s.active_mode = detect_current_mode();
+                        s.power_state = fallback_power_state(s.active_mode);
+                        s.current_hz = current_refresh_hz();
+                        s.tray.update_tooltip(s.active_mode, s.lang);
+                        set_status(s, summary, false, &mut actions);
+                    } else if s.visible {
+                        actions.repaint = true;
+                    }
+                } else if ev == PBT_APMSUSPEND {
+                    restore_auto_if_active(s);
+                    actions.sync_curve_timer = Some(false);
+                } else if ev == PBT_APMRESUMEAUTOMATIC {
+                    if s.config.fan_curve.enabled && can_control_fans(s.wmi_status) {
+                        actions.sync_curve_timer = Some(true);
+                    }
+                    s.active_mode = detect_current_mode();
+                    s.power_state = fallback_power_state(s.active_mode);
+                    if s.visible {
+                        actions.repaint = true;
                     }
                 }
             });
@@ -741,15 +859,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
                 let mut actions = DeferredActions::default();
-                APP.with(|cell| {
-                    if let Ok(mut opt) = cell.try_borrow_mut() {
-                        if let Some(s) = opt.as_mut() {
-                            if s.visible {
-                                prepare_hide(s, &mut actions);
-                            } else {
-                                prepare_show(s, &mut actions);
-                            }
-                        }
+                with_app(|s| {
+                    if s.visible {
+                        prepare_hide(s, &mut actions);
+                    } else {
+                        prepare_show(s, &mut actions);
                     }
                 });
                 execute_actions(hwnd, actions);
@@ -763,20 +877,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        if kind == SIZE_MINIMIZED {
-                            if s.config.minimize_to_tray {
-                                prepare_hide(s, &mut actions);
-                            } else {
-                                s.visible = false;
-                                pause_state(s, &mut actions);
-                            }
-                        } else if let Some(r) = s.renderer.as_mut() {
-                            r.resize(w, h);
-                        }
+            with_app(|s| {
+                if kind == SIZE_MINIMIZED {
+                    if s.config.minimize_to_tray {
+                        prepare_hide(s, &mut actions);
+                    } else {
+                        s.visible = false;
+                        pause_state(s, &mut actions);
                     }
+                } else if let Some(r) = s.renderer.as_mut() {
+                    r.resize(w, h);
                 }
             });
             execute_actions(hwnd, actions);
@@ -787,17 +897,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let cmd = (wparam.0 & 0xFFF0) as u32;
             if cmd == SC_MINIMIZE {
                 let mut actions = DeferredActions::default();
-                let handled = APP.with(|cell| {
-                    if let Ok(mut opt) = cell.try_borrow_mut() {
-                        if let Some(s) = opt.as_mut() {
-                            if s.config.minimize_to_tray {
-                                prepare_hide(s, &mut actions);
-                                return true;
-                            }
-                        }
+                let handled = with_app(|s| {
+                    if s.config.minimize_to_tray {
+                        prepare_hide(s, &mut actions);
+                        true
+                    } else {
+                        false
                     }
-                    false
-                });
+                })
+                .unwrap_or(false);
                 if handled {
                     execute_actions(hwnd, actions);
                     return LRESULT(0);
@@ -809,16 +917,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        s.dpi = new_dpi.max(96);
-                        let (ww, wh) = calc_window_size(s.dpi);
-                        let suggested = &*(lparam.0 as *const RECT);
-                        actions.dpi_pos = Some((suggested.left, suggested.top, ww, wh, s.dpi));
-                        actions.repaint = true;
-                    }
-                }
+            with_app(|s| {
+                s.dpi = new_dpi.max(96);
+                let (ww, wh) = calc_window_size(s.dpi);
+                let suggested = &*(lparam.0 as *const RECT);
+                actions.dpi_pos = Some((suggested.left, suggested.top, ww, wh, s.dpi));
+                actions.repaint = true;
             });
             execute_actions(hwnd, actions);
             LRESULT(0)
@@ -826,41 +930,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         WM_TIMER => {
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        match wparam.0 {
-                            TIMER_INITIAL_SAMPLE => {
-                                let _ = KillTimer(hwnd, TIMER_INITIAL_SAMPLE);
-                                if s.visible {
-                                    s.snapshot = s.sampler.sample();
-                                    s.has_sample = true;
-                                    actions.repaint = true;
-                                }
-                            }
-                            TIMER_TELEMETRY => {
-                                if s.visible {
-                                    s.snapshot = s.sampler.sample();
-                                    s.has_sample = true;
-                                    actions.repaint = true;
-                                } else {
-                                    pause_state(s, &mut actions);
-                                }
-                            }
-                            TIMER_FAN_CURVE => {
-                                tick_fan_curve(s);
-                            }
-                            TIMER_STATUS_CLEAR => {
-                                actions.stop_status_timer = true;
-                                s.status_msg = None;
-                                if s.visible {
-                                    actions.repaint = true;
-                                }
-                            }
-                            _ => {}
-                        }
+            with_app(|s| match wparam.0 {
+                TIMER_INITIAL_SAMPLE => {
+                    let _ = KillTimer(hwnd, TIMER_INITIAL_SAMPLE);
+                    if s.visible {
+                        s.snapshot = s.sampler.sample();
+                        s.has_sample = true;
+                        actions.repaint = true;
                     }
                 }
+                TIMER_TELEMETRY => {
+                    if s.visible {
+                        s.snapshot = s.sampler.sample();
+                        s.has_sample = true;
+                        actions.repaint = true;
+                    } else {
+                        pause_state(s, &mut actions);
+                    }
+                }
+                TIMER_FAN_CURVE => tick_fan_curve(s),
+                TIMER_STATUS_CLEAR => {
+                    actions.stop_status_timer = true;
+                    s.status_msg = None;
+                    if s.visible {
+                        actions.repaint = true;
+                    }
+                }
+                _ => {}
             });
             execute_actions(hwnd, actions);
             LRESULT(0)
@@ -868,61 +964,36 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         WM_MOUSEMOVE => {
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        let (lx, ly) = logical_pos(lparam, s.dpi);
-                        if let Some(idx) = s.dragging_point {
-                            if idx < s.curve_points.len() {
-                                let min_t = if idx == 0 {
-                                    25
-                                } else {
-                                    s.curve_points[idx - 1].temp_c.saturating_add(2)
-                                };
-                                let max_t = if idx + 1 >= s.curve_points.len() {
-                                    95
-                                } else {
-                                    s.curve_points[idx + 1].temp_c.saturating_sub(2)
-                                };
-                                let new_t = x_to_temp(lx).clamp(min_t, max_t.max(min_t));
-                                let new_p = y_to_pct(ly);
-                                s.curve_points[idx].temp_c = new_t;
-                                s.curve_points[idx].fan_pct = new_p;
-                                actions.repaint = true;
-                            }
-                            return;
-                        }
-
-                        if !s.tracking_leave {
-                            let mut tme = TRACKMOUSEEVENT {
-                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: hwnd,
-                                dwHoverTime: 0,
-                            };
-                            let _ = TrackMouseEvent(&mut tme);
-                            s.tracking_leave = true;
-                        }
-                        let target = hit_test(
-                            lx,
-                            ly,
-                            s.tab,
-                            &s.supported_hz,
-                            s.is_elevated,
-                            can_set_policy(s.wmi_status),
-                            can_control_fans(s.wmi_status),
-                            &s.curve_points,
-                        );
-                        if target != s.hover {
-                            s.hover = target;
-                            actions.set_cursor = Some(if target.is_some() {
-                                IDC_HAND
-                            } else {
-                                IDC_ARROW
-                            });
-                            actions.repaint = true;
-                        }
+            with_app(|s| {
+                let (lx, ly) = logical_pos(lparam, s.dpi);
+                if let Some(idx) = s.dragging_point {
+                    if idx < s.curve_points.len() {
+                        let min_t = if idx == 0 { 25 } else { s.curve_points[idx - 1].temp_c.saturating_add(2) };
+                        let max_t = if idx + 1 >= s.curve_points.len() { 95 } else { s.curve_points[idx + 1].temp_c.saturating_sub(2) };
+                        let new_t = x_to_temp(lx).clamp(min_t, max_t.max(min_t));
+                        let new_p = y_to_pct(ly);
+                        s.curve_points[idx].temp_c = new_t;
+                        s.curve_points[idx].fan_pct = new_p;
+                        actions.repaint = true;
                     }
+                    return;
+                }
+
+                if !s.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    s.tracking_leave = true;
+                }
+                let target = hit_test(lx, ly, &make_hit_ctx(s));
+                if target != s.hover {
+                    s.hover = target;
+                    actions.set_cursor = Some(if target.is_some() { IDC_HAND } else { IDC_ARROW });
+                    actions.repaint = true;
                 }
             });
             execute_actions(hwnd, actions);
@@ -931,17 +1002,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         WM_MOUSELEAVE => {
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        s.tracking_leave = false;
-                        if s.dragging_point.is_none() {
-                            s.pressed = None;
-                            if s.hover.is_some() {
-                                s.hover = None;
-                                actions.repaint = true;
-                            }
-                        }
+            with_app(|s| {
+                s.tracking_leave = false;
+                if s.dragging_point.is_none() {
+                    s.pressed = None;
+                    if s.hover.is_some() {
+                        s.hover = None;
+                        actions.repaint = true;
                     }
                 }
             });
@@ -951,30 +1018,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         WM_LBUTTONDOWN => {
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        let (lx, ly) = logical_pos(lparam, s.dpi);
-                        let target = hit_test(
-                            lx,
-                            ly,
-                            s.tab,
-                            &s.supported_hz,
-                            s.is_elevated,
-                            can_set_policy(s.wmi_status),
-                            can_control_fans(s.wmi_status),
-                            &s.curve_points,
-                        );
-                        if let Some(HitTarget::FanCurvePoint(idx)) = target {
-                            s.dragging_point = Some(idx);
-                            actions.capture_mouse = Some(true);
-                            actions.repaint = true;
-                        } else {
-                            s.pressed = target;
-                            if target.is_some() {
-                                actions.repaint = true;
-                            }
-                        }
+            with_app(|s| {
+                let (lx, ly) = logical_pos(lparam, s.dpi);
+                let target = hit_test(lx, ly, &make_hit_ctx(s));
+                if let Some(HitTarget::FanCurvePoint(idx)) = target {
+                    s.dragging_point = Some(idx);
+                    actions.capture_mouse = Some(true);
+                    actions.repaint = true;
+                } else {
+                    s.pressed = target;
+                    if target.is_some() {
+                        actions.repaint = true;
                     }
                 }
             });
@@ -984,72 +1038,68 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         WM_LBUTTONUP => {
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        if s.dragging_point.take().is_some() {
-                            actions.capture_mouse = Some(false);
-                            s.curve_points = sanitize_points(&s.curve_points);
-                            s.config.fan_curve.points = s.curve_points.clone();
-                            let _ = s.config.save();
-                            if s.config.fan_curve.enabled {
-                                tick_fan_curve(s);
-                            }
-                            actions.repaint = true;
-                            return;
-                        }
-                        let (lx, ly) = logical_pos(lparam, s.dpi);
-                        let target = hit_test(
-                            lx,
-                            ly,
-                            s.tab,
-                            &s.supported_hz,
-                            s.is_elevated,
-                            can_set_policy(s.wmi_status),
-                            can_control_fans(s.wmi_status),
-                            &s.curve_points,
-                        );
-                        let was_pressed = s.pressed.take();
-                        if let Some(t) = target {
-                            if target == was_pressed {
-                                match t {
-                                    HitTarget::Tab(tab) => {
-                                        if s.tab != tab {
-                                            s.tab = tab;
-                                            s.hover = None;
-                                            if tab == ActiveTab::System {
-                                                s.power_state = fallback_power_state(s.active_mode);
-                                            }
-                                            actions.repaint = true;
-                                        }
+            with_app(|s| {
+                if s.dragging_point.take().is_some() {
+                    actions.capture_mouse = Some(false);
+                    s.curve_points = sanitize_points(&s.curve_points);
+                    s.config.fan_curve.points = s.curve_points.clone();
+                    let _ = s.config.save();
+                    if s.config.fan_curve.enabled {
+                        tick_fan_curve(s);
+                    }
+                    actions.repaint = true;
+                    return;
+                }
+                let (lx, ly) = logical_pos(lparam, s.dpi);
+                let target = hit_test(lx, ly, &make_hit_ctx(s));
+                let was_pressed = s.pressed.take();
+                if let Some(t) = target {
+                    if target == was_pressed {
+                        match t {
+                            HitTarget::Tab(tab) => {
+                                if s.tab != tab {
+                                    s.tab = tab;
+                                    s.hover = None;
+                                    if tab == ActiveTab::System {
+                                        s.power_state = fallback_power_state(s.active_mode);
                                     }
-                                    HitTarget::ModeSegment(mode) => switch_mode(s, mode, &mut actions),
-                                    HitTarget::RefreshRate(hz) => switch_refresh(s, hz, &mut actions),
-                                    HitTarget::OptionRow(opt) => toggle_option(s, opt, &mut actions),
-                                    HitTarget::FanAdminBtn => {
-                                        match relaunch_as_admin() {
-                                            Ok(()) => {
-                                                restore_auto_if_active(s);
-                                                s.tray.remove();
-                                                actions.destroy_window = true;
-                                            }
-                                            Err(e) => set_status(s, e, true, &mut actions),
-                                        }
-                                    }
-                                    HitTarget::FanPolicy(pol) => switch_fan_policy(s, pol, &mut actions),
-                                    HitTarget::FanCurveToggle => toggle_fan_curve(s, &mut actions),
-                                    HitTarget::FanCurveReset => reset_fan_curve(s, &mut actions),
-                                    HitTarget::FanCurvePoint(_) => {}
-                                    HitTarget::UpdateBtn => trigger_update_check(s, &mut actions),
-                                    HitTarget::LangFr => switch_lang(s, Lang::Fr, &mut actions),
-                                    HitTarget::LangEn => switch_lang(s, Lang::En, &mut actions),
-                                    HitTarget::HideButton => prepare_hide(s, &mut actions),
+                                    actions.repaint = true;
                                 }
                             }
-                        } else if was_pressed.is_some() {
-                            actions.repaint = true;
+                            HitTarget::ModeSegment(mode) => switch_mode(s, mode, &mut actions),
+                            HitTarget::RefreshRate(hz) => switch_refresh(s, hz, &mut actions),
+                            HitTarget::OmenKey(act) => switch_omen_action(s, act, &mut actions),
+                            HitTarget::OptionRow(opt) => toggle_option(s, opt, &mut actions),
+                            HitTarget::FanAdminBtn => match relaunch_as_admin() {
+                                Ok(()) => {
+                                    restore_auto_if_active(s);
+                                    s.tray.remove();
+                                    actions.destroy_window = true;
+                                }
+                                Err(e) => set_status(s, e, true, &mut actions),
+                            },
+                            HitTarget::FanPolicy(pol) => switch_fan_policy(s, pol, &mut actions),
+                            HitTarget::FanCurveToggle => toggle_fan_curve(s, &mut actions),
+                            HitTarget::FanCurveReset => reset_fan_curve(s, &mut actions),
+                            HitTarget::FanCurvePoint(_) => {}
+                            HitTarget::RyzenToggle => {
+                                s.config.ryzen_limits_enabled = !s.config.ryzen_limits_enabled;
+                                let _ = s.config.save();
+                                if s.config.ryzen_limits_enabled {
+                                    let _ = apply_apu_limits(s.active_mode, &s.config);
+                                }
+                                actions.repaint = true;
+                            }
+                            HitTarget::GpuWakeBtn => run_gpu_wake_check(s, &mut actions),
+                            HitTarget::WmiDiagBtn => run_wmi_diag(s, &mut actions),
+                            HitTarget::UpdateBtn => trigger_update_check(s, &mut actions),
+                            HitTarget::LangFr => switch_lang(s, Lang::Fr, &mut actions),
+                            HitTarget::LangEn => switch_lang(s, Lang::En, &mut actions),
+                            HitTarget::HideButton => prepare_hide(s, &mut actions),
                         }
                     }
+                } else if was_pressed.is_some() {
+                    actions.repaint = true;
                 }
             });
             execute_actions(hwnd, actions);
@@ -1060,37 +1110,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
                 let mut actions = DeferredActions::default();
-                let handled = APP.with(|cell| {
-                    if let Ok(mut opt) = cell.try_borrow_mut() {
-                        if let Some(s) = opt.as_mut() {
-                            if s.config.minimize_to_tray {
-                                prepare_hide(s, &mut actions);
-                                return true;
-                            }
-                        }
+                let handled = with_app(|s| {
+                    if s.config.minimize_to_tray {
+                        prepare_hide(s, &mut actions);
+                        true
+                    } else {
+                        false
                     }
-                    false
-                });
+                })
+                .unwrap_or(false);
                 if handled {
                     execute_actions(hwnd, actions);
                     return LRESULT(0);
                 }
             } else if vk == VK_TAB.0 {
                 let mut actions = DeferredActions::default();
-                APP.with(|cell| {
-                    if let Ok(mut opt) = cell.try_borrow_mut() {
-                        if let Some(s) = opt.as_mut() {
-                            s.tab = match s.tab {
-                                ActiveTab::Control => ActiveTab::Fans,
-                                ActiveTab::Fans => ActiveTab::System,
-                                ActiveTab::System => ActiveTab::Control,
-                            };
-                            if s.tab == ActiveTab::System {
-                                s.power_state = fallback_power_state(s.active_mode);
-                            }
-                            actions.repaint = true;
-                        }
+                with_app(|s| {
+                    s.tab = match s.tab {
+                        ActiveTab::Control => ActiveTab::Fans,
+                        ActiveTab::Fans => ActiveTab::System,
+                        ActiveTab::System => ActiveTab::Control,
+                    };
+                    if s.tab == ActiveTab::System {
+                        s.power_state = fallback_power_state(s.active_mode);
                     }
+                    actions.repaint = true;
                 });
                 execute_actions(hwnd, actions);
                 return LRESULT(0);
@@ -1107,13 +1151,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             };
             if let Some(m) = mode {
                 let mut actions = DeferredActions::default();
-                APP.with(|cell| {
-                    if let Ok(mut opt) = cell.try_borrow_mut() {
-                        if let Some(s) = opt.as_mut() {
-                            switch_mode(s, m, &mut actions);
-                        }
-                    }
-                });
+                with_app(|s| switch_mode(s, m, &mut actions));
                 execute_actions(hwnd, actions);
             }
             LRESULT(0)
@@ -1124,63 +1162,41 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let mut actions = DeferredActions::default();
             match ev {
                 WM_LBUTTONUP => {
-                    APP.with(|cell| {
-                        if let Ok(mut opt) = cell.try_borrow_mut() {
-                            if let Some(s) = opt.as_mut() {
-                                if s.visible {
-                                    prepare_hide(s, &mut actions);
-                                } else {
-                                    prepare_show(s, &mut actions);
-                                }
-                            }
+                    with_app(|s| {
+                        if s.visible {
+                            prepare_hide(s, &mut actions);
+                        } else {
+                            prepare_show(s, &mut actions);
                         }
                     });
                 }
                 WM_LBUTTONDBLCLK => {
-                    APP.with(|cell| {
-                        if let Ok(mut opt) = cell.try_borrow_mut() {
-                            if let Some(s) = opt.as_mut() {
-                                prepare_show(s, &mut actions);
-                            }
-                        }
-                    });
+                    with_app(|s| prepare_show(s, &mut actions));
                 }
                 WM_RBUTTONUP => {
-                    let (mode, supported_hz, current_hz, lang) = APP.with(|cell| {
-                        cell.try_borrow()
-                            .ok()
-                            .and_then(|opt| {
-                                opt.as_ref().map(|s| {
-                                    (s.active_mode, s.supported_hz.clone(), s.current_hz, s.lang)
-                                })
-                            })
-                            .unwrap_or((PowerMode::Balanced, Vec::new(), None, Lang::detect_system()))
-                    });
+                    let (mode, supported_hz, current_hz, lang) = with_app_ref(|s| {
+                        (s.active_mode, s.supported_hz.clone(), s.current_hz, s.lang)
+                    })
+                    .unwrap_or((PowerMode::Balanced, Vec::new(), None, Lang::detect_system()));
                     let cmd = show_context_menu(hwnd, mode, &supported_hz, current_hz, lang);
-                    APP.with(|cell| {
-                        if let Ok(mut opt) = cell.try_borrow_mut() {
-                            if let Some(s) = opt.as_mut() {
-                                if cmd == MENU_MODE_SILENCE {
-                                    switch_mode(s, PowerMode::Silence, &mut actions);
-                                } else if cmd == MENU_MODE_BALANCED {
-                                    switch_mode(s, PowerMode::Balanced, &mut actions);
-                                } else if cmd == MENU_MODE_PERF {
-                                    switch_mode(s, PowerMode::PerfMax, &mut actions);
-                                } else if cmd >= MENU_REFRESH_BASE
-                                    && cmd < MENU_REFRESH_BASE + s.supported_hz.len()
-                                {
-                                    let hz = s.supported_hz[cmd - MENU_REFRESH_BASE];
-                                    switch_refresh(s, hz, &mut actions);
-                                } else if cmd == MENU_OPEN {
-                                    prepare_show(s, &mut actions);
-                                } else if cmd == MENU_QUIT {
-                                    restore_auto_if_active(s);
-                                    pause_state(s, &mut actions);
-                                    s.tray.remove();
-                                    actions.sync_curve_timer = Some(false);
-                                    actions.destroy_window = true;
-                                }
-                            }
+                    with_app(|s| {
+                        if cmd == MENU_MODE_SILENCE {
+                            switch_mode(s, PowerMode::Silence, &mut actions);
+                        } else if cmd == MENU_MODE_BALANCED {
+                            switch_mode(s, PowerMode::Balanced, &mut actions);
+                        } else if cmd == MENU_MODE_PERF {
+                            switch_mode(s, PowerMode::PerfMax, &mut actions);
+                        } else if cmd >= MENU_REFRESH_BASE && cmd < MENU_REFRESH_BASE + s.supported_hz.len() {
+                            let hz = s.supported_hz[cmd - MENU_REFRESH_BASE];
+                            switch_refresh(s, hz, &mut actions);
+                        } else if cmd == MENU_OPEN {
+                            prepare_show(s, &mut actions);
+                        } else if cmd == MENU_QUIT {
+                            restore_auto_if_active(s);
+                            pause_state(s, &mut actions);
+                            s.tray.remove();
+                            actions.sync_curve_timer = Some(false);
+                            actions.destroy_window = true;
                         }
                     });
                 }
@@ -1192,19 +1208,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         WM_CLOSE => {
             let mut actions = DeferredActions::default();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(s) = opt.as_mut() {
-                        if s.config.minimize_to_tray {
-                            prepare_hide(s, &mut actions);
-                        } else {
-                            restore_auto_if_active(s);
-                            pause_state(s, &mut actions);
-                            s.tray.remove();
-                            actions.sync_curve_timer = Some(false);
-                            actions.destroy_window = true;
-                        }
-                    }
+            with_app(|s| {
+                if s.config.minimize_to_tray {
+                    prepare_hide(s, &mut actions);
+                } else {
+                    restore_auto_if_active(s);
+                    pause_state(s, &mut actions);
+                    s.tray.remove();
+                    actions.sync_curve_timer = Some(false);
+                    actions.destroy_window = true;
                 }
             });
             execute_actions(hwnd, actions);
@@ -1213,6 +1225,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         WM_DESTROY => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+            uninstall_hook();
             let mut actions = DeferredActions::default();
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
@@ -1313,8 +1326,11 @@ pub fn run(start_minimized: bool, initial_tab: InitialTab) -> Result<(), String>
         let supported_hz = supported_refresh_hz();
         let current_hz = current_refresh_hz();
         let autostart = is_autostart_enabled();
+        let admin_autostart = is_admin_autostart_enabled();
         let hotkey_enabled = config.global_hotkey;
+        let omen_enabled = config.omen_key_action != OmenKeyAction::Disabled;
         let elevated = is_elevated();
+        let ryzen_detected = detect_ryzenadj().is_some();
         let (wmi, wmi_status) = if elevated {
             let client = HpWmiClient::probe();
             let status = client.status();
@@ -1344,6 +1360,9 @@ pub fn run(start_minimized: bool, initial_tab: InitialTab) -> Result<(), String>
         if hotkey_enabled {
             set_hotkey(hwnd, true);
         }
+        if omen_enabled {
+            sync_omen_hook(hwnd, true);
+        }
 
         APP.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
@@ -1362,6 +1381,7 @@ pub fn run(start_minimized: bool, initial_tab: InitialTab) -> Result<(), String>
                 tab,
                 active_mode,
                 autostart,
+                admin_autostart,
                 is_elevated: elevated,
                 wmi,
                 wmi_status,
@@ -1370,6 +1390,8 @@ pub fn run(start_minimized: bool, initial_tab: InitialTab) -> Result<(), String>
                 dragging_point: None,
                 last_curve_pct: 0,
                 last_curve_temp: 0.0,
+                ryzen_detected,
+                diag_msg: None,
                 update_state: UpdateUiState::Idle,
                 update_url: None,
                 update_rx: None,

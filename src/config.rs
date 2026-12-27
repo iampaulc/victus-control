@@ -1,4 +1,5 @@
 use crate::fan_curve::FanCurveConfig;
+use crate::omen_key::OmenKeyAction;
 use crate::power::PowerMode;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -15,6 +16,9 @@ fn default_silence() -> PowerMode {
 }
 fn default_lang() -> String {
     "auto".to_string()
+}
+fn default_omen_action() -> OmenKeyAction {
+    OmenKeyAction::ToggleWindow
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +42,9 @@ pub struct AppConfig {
     pub global_hotkey: bool,
     pub fan_curve: FanCurveConfig,
     pub thermal_policy_sync: bool,
+    #[serde(default = "default_omen_action")]
+    pub omen_key_action: OmenKeyAction,
+    pub ryzen_limits_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -56,6 +63,8 @@ impl Default for AppConfig {
             global_hotkey: true,
             fan_curve: FanCurveConfig::default(),
             thermal_policy_sync: false,
+            omen_key_action: default_omen_action(),
+            ryzen_limits_enabled: false,
         }
     }
 }
@@ -99,7 +108,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v1_and_v2_configs_deserialize_with_v3_defaults() {
+    fn v1_v2_v3_configs_deserialize_with_v05_defaults() {
         let v1_json = r#"{
             "last_mode": "silence",
             "minimize_to_tray": false,
@@ -115,6 +124,8 @@ mod tests {
         assert!(!cfg.fan_curve.enabled);
         assert_eq!(cfg.fan_curve.points.len(), 5);
         assert!(!cfg.thermal_policy_sync);
+        assert_eq!(cfg.omen_key_action, OmenKeyAction::ToggleWindow);
+        assert!(!cfg.ryzen_limits_enabled);
         assert_eq!(cfg.language, "auto");
         assert!(cfg.global_hotkey);
     }

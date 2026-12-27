@@ -185,7 +185,9 @@ impl NvmlClient {
                 ($name:expr, $ty:ty) => {{
                     let ptr = GetProcAddress(module, windows::core::PCSTR($name.as_ptr()));
                     match ptr {
-                        Some(f) => std::mem::transmute::<_, $ty>(f),
+                        Some(f) => {
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f)
+                        }
                         None => {
                             let _ = FreeLibrary(module);
                             return None;

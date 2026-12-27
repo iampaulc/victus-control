@@ -1,7 +1,9 @@
 use crate::config::AppConfig;
 use crate::display::{pick_ac_refresh_hz, pick_battery_refresh_hz, set_refresh_hz, supported_refresh_hz};
 use crate::hardware::PowerSource;
+use crate::hp_wmi::{is_elevated, HpWmiClient, ThermalPolicy};
 use crate::i18n::{strings, Lang};
+use crate::ryzen::apply_apu_limits;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use windows::core::GUID;
@@ -78,6 +80,14 @@ impl PowerMode {
             Self::Balanced => (GUID_SCHEME_BALANCED, 100, BOOST_EFFICIENT_ENABLED),
             Self::PerfMax => (GUID_SCHEME_HIGH_PERF, 100, BOOST_AGGRESSIVE),
         }
+    }
+}
+
+pub const fn thermal_policy_for_mode(mode: PowerMode) -> ThermalPolicy {
+    match mode {
+        PowerMode::Silence => ThermalPolicy::Cool,
+        PowerMode::Balanced => ThermalPolicy::Auto,
+        PowerMode::PerfMax => ThermalPolicy::Perf,
     }
 }
 
@@ -253,6 +263,17 @@ pub fn apply_mode(mode: PowerMode) -> Result<String, String> {
     let mut cfg = AppConfig::load();
     cfg.last_mode = mode;
     let _ = cfg.save();
+    let _ = apply_apu_limits(mode, &cfg);
+
+    // Sync HP BIOS thermal policy (`0x1A`) when elevated, custom fan curve is off,
+    // and thermal policy sync is enabled. Never fails the Windows power plan switch.
+    if is_elevated()
+        && !cfg.fan_curve.enabled
+        && (cfg.thermal_policy_sync || cfg.fan_curve.thermal_policy_sync)
+    {
+        let wmi = HpWmiClient::probe();
+        let _ = wmi.set_thermal_policy(thermal_policy_for_mode(mode));
+    }
 
     let lang = Lang::resolve(&cfg.language);
     let label = mode_label(mode, lang);
@@ -344,5 +365,12 @@ mod tests {
         assert_eq!(classify_mode(&GUID_SCHEME_BALANCED, 100, 1), PowerMode::Balanced);
         assert_eq!(classify_mode(&GUID_SCHEME_HIGH_PERF, 100, 2), PowerMode::PerfMax);
         assert_eq!(classify_mode(&GUID_SCHEME_BALANCED, 100, 2), PowerMode::PerfMax);
+    }
+
+    #[test]
+    fn thermal_policy_maps_from_power_mode() {
+        assert_eq!(thermal_policy_for_mode(PowerMode::Silence), ThermalPolicy::Cool);
+        assert_eq!(thermal_policy_for_mode(PowerMode::Balanced), ThermalPolicy::Auto);
+        assert_eq!(thermal_policy_for_mode(PowerMode::PerfMax), ThermalPolicy::Perf);
     }
 }

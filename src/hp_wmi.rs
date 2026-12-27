@@ -1,8 +1,11 @@
 use crate::fan_curve::MAX_SAFE_FAN_PCT;
+use crate::hardware::detect_hardware;
 use serde::Serialize;
 use std::cell::Cell;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use windows::core::{w, BSTR, IUnknown, Interface, PCWSTR, VARIANT};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Security::{
@@ -39,6 +42,10 @@ const CMD_VICTUS_S_GET_FAN_TABLE: u32 = 0x2F;
 
 /// Safe default maximum fan level when fan table metadata is unavailable.
 const DEFAULT_MAX_FAN_LEVEL: u8 = 55;
+
+/// HP Victus BIOS reverts manual `0x2E` targets to Auto after ~120 s.
+/// Refresh safely every 45 s while a custom fan curve is actively enabled.
+pub const KEEPALIVE_INTERVAL_SECS: u64 = 45;
 
 const RPC_C_AUTHN_WINNT: u32 = 10;
 const RPC_C_AUTHZ_NONE: u32 = 0;
@@ -289,6 +296,7 @@ pub struct HpWmiClient {
     cpu_max_lvl: u8,
     gpu_max_lvl: u8,
     manual_active: Cell<bool>,
+    last_keepalive: Cell<Option<Instant>>,
 }
 
 impl HpWmiClient {
@@ -306,6 +314,7 @@ impl HpWmiClient {
             cpu_max_lvl: DEFAULT_MAX_FAN_LEVEL,
             gpu_max_lvl: DEFAULT_MAX_FAN_LEVEL,
             manual_active: Cell::new(false),
+            last_keepalive: Cell::new(None),
         }
     }
 
@@ -332,6 +341,7 @@ impl HpWmiClient {
             cpu_max_lvl: DEFAULT_MAX_FAN_LEVEL,
             gpu_max_lvl: DEFAULT_MAX_FAN_LEVEL,
             manual_active: Cell::new(false),
+            last_keepalive: Cell::new(None),
         };
 
         let mut has_rpm = false;
@@ -550,11 +560,28 @@ impl HpWmiClient {
         let levels = encode_safe_fan_levels(cpu_pct, gpu_pct, self.cpu_max_lvl, self.gpu_max_lvl);
         let (rc, _) = self.bios_call_128(CMD_VICTUS_S_FAN_SPEED_SET, &levels)?;
         if rc == 0 {
-            self.manual_active.set(levels[0] > 0 || levels[1] > 0);
+            let active = levels[0] > 0 || levels[1] > 0;
+            self.manual_active.set(active);
+            self.last_keepalive.set(active.then(Instant::now));
             Ok(())
         } else {
             Err(format!("HP BIOS rejected fan target (code {rc})"))
         }
+    }
+
+    pub fn needs_keepalive(&self) -> bool {
+        if !self.manual_active.get() {
+            return false;
+        }
+        needs_keepalive_elapsed(self.last_keepalive.get(), Instant::now())
+    }
+
+    /// Refreshes an active `0x2E` manual fan target every 45 s so HP BIOS doesn't auto-revert.
+    pub fn keep_alive_tick(&self, cpu_pct: u8, gpu_pct: u8) -> Result<(), String> {
+        if !self.needs_keepalive() {
+            return Ok(());
+        }
+        self.set_fan_levels_safe(cpu_pct, gpu_pct)
     }
 
     /// Hands fan control cleanly back to HP BIOS automatic thermal management.
@@ -565,8 +592,169 @@ impl HpWmiClient {
         let _ = self.bios_call_128(CMD_VICTUS_S_FAN_SPEED_SET, &[0, 0]);
         let _ = self.set_thermal_policy(ThermalPolicy::Auto);
         self.manual_active.set(false);
+        self.last_keepalive.set(None);
         Ok(())
     }
+
+    fn has_bios_event_schema(&self) -> bool {
+        let Some(services) = self.services.as_ref() else {
+            return false;
+        };
+        let mut cls: Option<IWbemClassObject> = None;
+        unsafe {
+            services
+                .GetObject(&BSTR::from("HP_BIOSEvent"), Default::default(), None, Some(&mut cls), None)
+                .is_ok()
+                && cls.is_some()
+        }
+    }
+}
+
+pub fn needs_keepalive_elapsed(last: Option<Instant>, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WmiCmdProbe {
+    pub command: String,
+    pub ok: bool,
+    pub return_code: Option<u32>,
+    pub raw_hex: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WmiProbeReport {
+    pub version: String,
+    pub elevated: bool,
+    pub manufacturer: String,
+    pub model: String,
+    pub board_id: String,
+    pub bios_version: String,
+    pub cpu_name: String,
+    pub wmi_status: HpWmiStatus,
+    pub hp_bios_event_schema: bool,
+    pub cmd_0x2d_victus_s_rpm: WmiCmdProbe,
+    pub cmd_0x2f_fan_table: WmiCmdProbe,
+    pub cmd_0x11_legacy_fan: WmiCmdProbe,
+    pub acpi_temp_c: Option<f32>,
+    pub acpi_temp_error: Option<String>,
+}
+
+fn format_hex_preview(bytes: &[u8]) -> String {
+    let preview_len = bytes.len().min(32);
+    bytes[..preview_len]
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn skipped_probe(cmd: &str, reason: &str) -> WmiCmdProbe {
+    WmiCmdProbe {
+        command: cmd.to_string(),
+        ok: false,
+        return_code: None,
+        raw_hex: None,
+        error: Some(reason.to_string()),
+    }
+}
+
+fn run_readonly_cmd_probe(client: &HpWmiClient, label: &str, cmd_type: u32) -> WmiCmdProbe {
+    match client.bios_call_128(cmd_type, &[]) {
+        Ok((rc, data)) => WmiCmdProbe {
+            command: label.to_string(),
+            ok: rc == 0,
+            return_code: Some(rc),
+            raw_hex: (!data.is_empty()).then(|| format_hex_preview(&data)),
+            error: None,
+        },
+        Err(e) => WmiCmdProbe {
+            command: label.to_string(),
+            ok: false,
+            return_code: None,
+            raw_hex: None,
+            error: Some(e),
+        },
+    }
+}
+
+/// Generates a strictly read-only HP WMI diagnostic report.
+/// Safe to call unprivileged (reports `NotElevated` cleanly without errors or writes).
+pub fn probe_wmi_report() -> WmiProbeReport {
+    let hw = detect_hardware();
+    let elevated = is_elevated();
+
+    if !elevated {
+        let reason = "Not elevated (run as Admin to query root\\WMI:hpqBIntM)";
+        return WmiProbeReport {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            elevated: false,
+            manufacturer: hw.manufacturer,
+            model: hw.model,
+            board_id: hw.board_id,
+            bios_version: hw.bios_version,
+            cpu_name: hw.cpu_name,
+            wmi_status: HpWmiStatus::NotElevated,
+            hp_bios_event_schema: false,
+            cmd_0x2d_victus_s_rpm: skipped_probe("0x2D", reason),
+            cmd_0x2f_fan_table: skipped_probe("0x2F", reason),
+            cmd_0x11_legacy_fan: skipped_probe("0x11", reason),
+            acpi_temp_c: None,
+            acpi_temp_error: Some("Access denied unprivileged".to_string()),
+        };
+    }
+
+    let client = HpWmiClient::probe();
+    let hp_bios_event_schema = client.has_bios_event_schema();
+    let (c2d, c2f, c11) = if client.services.is_some() && client.instance_path.is_some() {
+        (
+            run_readonly_cmd_probe(&client, "0x2D", CMD_VICTUS_S_FAN_SPEED_GET),
+            run_readonly_cmd_probe(&client, "0x2F", CMD_VICTUS_S_GET_FAN_TABLE),
+            run_readonly_cmd_probe(&client, "0x11", CMD_FAN_SPEED_GET_LEGACY),
+        )
+    } else {
+        let reason = "hpqBIntM unavailable";
+        (
+            skipped_probe("0x2D", reason),
+            skipped_probe("0x2F", reason),
+            skipped_probe("0x11", reason),
+        )
+    };
+    let acpi_temp_c = client.read_cpu_temp_wmi();
+    let acpi_temp_error = acpi_temp_c
+        .is_none()
+        .then(|| "MSAcpi_ThermalZoneTemperature unavailable".to_string());
+
+    WmiProbeReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        elevated: true,
+        manufacturer: hw.manufacturer,
+        model: hw.model,
+        board_id: hw.board_id,
+        bios_version: hw.bios_version,
+        cpu_name: hw.cpu_name,
+        wmi_status: client.status(),
+        hp_bios_event_schema,
+        cmd_0x2d_victus_s_rpm: c2d,
+        cmd_0x2f_fan_table: c2f,
+        cmd_0x11_legacy_fan: c11,
+        acpi_temp_c,
+        acpi_temp_error,
+    }
+}
+
+/// Writes the read-only WMI diagnostic report to `%TEMP%\victus_wmi_probe.json`.
+pub fn write_wmi_probe_temp() -> Result<PathBuf, String> {
+    let report = probe_wmi_report();
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("Failed to serialize WMI report: {e}"))?;
+    let path = std::env::temp_dir().join("victus_wmi_probe.json");
+    std::fs::write(&path, json).map_err(|e| format!("Failed to write WMI probe: {e}"))?;
+    Ok(path)
 }
 
 impl Drop for HpWmiClient {
@@ -626,5 +814,19 @@ mod tests {
         assert_eq!(ThermalPolicy::from_str_loose("cool"), Some(ThermalPolicy::Cool));
         assert_eq!(ThermalPolicy::from_str_loose("auto"), Some(ThermalPolicy::Auto));
         assert_eq!(ThermalPolicy::from_str_loose("perf"), Some(ThermalPolicy::Perf));
+    }
+
+    #[test]
+    fn keepalive_interval_triggers_after_45s() {
+        let now = Instant::now();
+        assert!(needs_keepalive_elapsed(None, now));
+        assert!(!needs_keepalive_elapsed(
+            Some(now),
+            now + Duration::from_secs(44)
+        ));
+        assert!(needs_keepalive_elapsed(
+            Some(now),
+            now + Duration::from_secs(45)
+        ));
     }
 }
