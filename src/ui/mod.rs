@@ -485,6 +485,7 @@ fn empty_snapshot() -> TelemetrySnapshot {
 fn fallback_power_state(mode: PowerMode) -> PowerState {
     read_power_state().unwrap_or(PowerState {
         active_scheme_guid: String::new(),
+        active_overlay_guid: None,
         detected_mode: mode,
         ac_max_cpu_pct: 100,
         dc_max_cpu_pct: 100,
@@ -503,6 +504,7 @@ fn logical_pos(lparam: LPARAM, dpi: u32) -> (f32, f32) {
 
 fn pause_state(s: &mut AppState, actions: &mut DeferredActions) {
     s.sampler.pause();
+    s.last_wmi_ui_sample = None;
     s.renderer = None;
     actions.stop_timers = true;
     let keep_curve = s.config.fan_curve.enabled && can_control_fans(s.wmi_status);
@@ -815,12 +817,16 @@ fn sample_with_cached_wmi(s: &mut AppState) {
             let (fc, fg) = wmi.read_fan_rpms();
             snap.fan_cpu_rpm = fc;
             snap.fan_gpu_rpm = fg;
-            snap.cpu_temp_c = wmi.read_cpu_temp_wmi();
+            if snap.cpu_temp_c.is_none() {
+                snap.cpu_temp_c = wmi.read_cpu_temp_wmi();
+            }
             s.last_wmi_ui_sample = Some(Instant::now());
         } else {
             snap.fan_cpu_rpm = s.snapshot.fan_cpu_rpm;
             snap.fan_gpu_rpm = s.snapshot.fan_gpu_rpm;
-            snap.cpu_temp_c = s.snapshot.cpu_temp_c;
+            if snap.cpu_temp_c.is_none() {
+                snap.cpu_temp_c = s.snapshot.cpu_temp_c;
+            }
         }
     }
     s.snapshot = snap;

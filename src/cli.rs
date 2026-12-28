@@ -806,6 +806,9 @@ pub fn handle_cli(raw_args: &[String]) -> Option<i32> {
                 power.detected_mode.as_id()
             ));
             out_line(&format!("Scheme GUID     : {}", power.active_scheme_guid));
+            if let Some(ov) = power.active_overlay_guid.as_deref() {
+                out_line(&format!("Overlay GUID    : {ov}"));
+            }
             out_line(&format!("Elevated        : {elevated}"));
             out_line(&format!(
                 "CPU max AC/DC   : {} % / {} %",

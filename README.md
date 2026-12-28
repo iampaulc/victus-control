@@ -12,10 +12,10 @@ Lightweight, safe, native Rust power, display & fan utility for **HP Victus / Om
 
 ## Features
 
-- **3 instant power profiles** (via locale-independent `powrprof.dll` GUIDs):
-  - **Quiet / Silence**: Balanced plan, CPU max `99%`, boost disabled (`PERFBOOSTMODE=0`).
-  - **Balanced / Équilibré**: Balanced plan, CPU max `100%`, efficient boost (`PERFBOOSTMODE=3`).
-  - **Perf Max**: High Performance plan (`SCHEME_MIN`), CPU max `100%`, aggressive boost (`PERFBOOSTMODE=2`).
+- **3 instant power profiles** (via locale-independent `powrprof.dll` GUIDs + live Windows 11 `Mode d'alimentation` overlay sync):
+  - **Quiet / Silence**: Balanced plan, CPU max `99%`, boost disabled (`PERFBOOSTMODE=0`), overlay *Best power efficiency*.
+  - **Balanced / Équilibré**: Balanced plan, CPU max `100%`, efficient boost (`PERFBOOSTMODE=3`), overlay *Balanced*.
+  - **Perf Max**: Balanced plan, CPU max `100%`, aggressive boost (`PERFBOOSTMODE=2`), overlay *Best performance* (keeps Windows 11 Settings live & synchronized).
 - **Display refresh rate switcher** (`EnumDisplaySettingsW` / `ChangeDisplaySettingsW`): instant switching across supported rates at your current resolution.
 - **Dedicated OMEN / Victus key remapping** (`WH_KEYBOARD_LL` on the GUI thread, zero extra threads): `Off | App | Mode | Hz`.
 - **Per-app / game profiles** (lightweight `CreateToolhelp32Snapshot` every 5 s, active only when profiles are configured): automatically switches power mode & refresh rate on launch and restores previous state on exit.

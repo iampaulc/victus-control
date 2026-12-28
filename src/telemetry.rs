@@ -1,5 +1,5 @@
 use crate::hardware::{find_nvidia_pci_instance, read_devinst_pci_bus_id, read_power_status, PowerStatusInfo};
-use crate::hp_wmi::{is_elevated, HpWmiClient};
+use crate::hp_wmi::{decode_acpi_thermal_dk, is_elevated, HpWmiClient};
 use serde::Serialize;
 use std::ffi::{c_char, c_void, CString, OsStr};
 use std::os::windows::ffi::OsStrExt;
@@ -16,9 +16,11 @@ use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W,
+    PDH_FMT_DOUBLE,
 };
+const PDH_MORE_DATA: u32 = 0x8000_07D2;
 use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
 use windows::Win32::System::SystemInformation::{
     GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -421,12 +423,105 @@ impl Drop for PdhPerfCounter {
     }
 }
 
+/// Non-elevated live ACPI thermal zone reader via PDH (zero `Winmgmt` load).
+struct PdhThermalCounter {
+    query: isize,
+    counter: isize,
+}
+
+impl PdhThermalCounter {
+    fn open() -> Option<Self> {
+        let mut query: isize = 0;
+        if unsafe { PdhOpenQueryW(None, 0, &mut query) } != 0 {
+            return None;
+        }
+        let mut counter: isize = 0;
+        let status = unsafe {
+            PdhAddEnglishCounterW(
+                query,
+                w!("\\Thermal Zone Information(*)\\High Precision Temperature"),
+                0,
+                &mut counter,
+            )
+        };
+        if status != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(query);
+            }
+            return None;
+        }
+        Some(Self { query, counter })
+    }
+
+    fn read_max_temp_c(&mut self) -> Option<f32> {
+        if unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return None;
+        }
+        let mut buf_size: u32 = 0;
+        let mut item_count: u32 = 0;
+        let rc1 = unsafe {
+            PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                None,
+            )
+        };
+        if rc1 != PDH_MORE_DATA || buf_size == 0 || buf_size > 64 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u64; (buf_size as usize).div_ceil(8)];
+        let rc2 = unsafe {
+            PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
+            )
+        };
+        if rc2 != 0 || item_count == 0 {
+            return None;
+        }
+        let items = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+                item_count as usize,
+            )
+        };
+        let mut best: Option<f32> = None;
+        for item in items {
+            if item.FmtValue.CStatus != 0 {
+                continue;
+            }
+            let raw = unsafe { item.FmtValue.Anonymous.doubleValue };
+            if raw.is_finite() && raw > 0.0 && raw < 6000.0 {
+                if let Some(c) = decode_acpi_thermal_dk(raw.round() as u32) {
+                    best = Some(best.map_or(c, |prev| prev.max(c)));
+                }
+            }
+        }
+        best
+    }
+}
+
+impl Drop for PdhThermalCounter {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PdhCloseQuery(self.query);
+        }
+    }
+}
+
 pub struct TelemetrySampler {
     prev_times: Option<(u64, u64, u64)>,
     cpu_count: usize,
     base_mhz: u32,
     pdh: Option<PdhPerfCounter>,
     pdh_retry_after: Option<Instant>,
+    pdh_temp: Option<PdhThermalCounter>,
+    pdh_temp_retry_after: Option<Instant>,
     gpu_devinst: Option<u32>,
     gpu_bus_id: Option<String>,
     gpu_retry_after: Option<Instant>,
@@ -455,6 +550,10 @@ impl TelemetrySampler {
         let pdh_retry_after = pdh
             .is_none()
             .then(|| Instant::now() + Duration::from_secs(PDH_RETRY_BACKOFF_SECS));
+        let pdh_temp = PdhThermalCounter::open();
+        let pdh_temp_retry_after = pdh_temp
+            .is_none()
+            .then(|| Instant::now() + Duration::from_secs(PDH_RETRY_BACKOFF_SECS));
 
         Self {
             prev_times: read_system_times(),
@@ -462,6 +561,8 @@ impl TelemetrySampler {
             base_mhz,
             pdh,
             pdh_retry_after,
+            pdh_temp,
+            pdh_temp_retry_after,
             gpu_devinst: gpu.as_ref().map(|(d, _)| *d),
             gpu_bus_id: gpu.and_then(|(_, b)| b),
             gpu_retry_after: None,
@@ -487,6 +588,8 @@ impl TelemetrySampler {
         self.nvml = None;
         self.pdh = None;
         self.pdh_retry_after = None;
+        self.pdh_temp = None;
+        self.pdh_temp_retry_after = None;
         self.prev_times = None;
     }
 
@@ -532,6 +635,21 @@ impl TelemetrySampler {
             read_base_and_current_mhz(self.cpu_count).map(|(_, cur)| cur)
         };
 
+        if self.pdh_temp.is_none() {
+            let can_retry = self
+                .pdh_temp_retry_after
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if can_retry {
+                self.pdh_temp = PdhThermalCounter::open();
+                self.pdh_temp_retry_after = self
+                    .pdh_temp
+                    .is_none()
+                    .then(|| Instant::now() + Duration::from_secs(PDH_RETRY_BACKOFF_SECS));
+            }
+        }
+        let pdh_cpu_temp = self.pdh_temp.as_mut().and_then(PdhThermalCounter::read_max_temp_c);
+
         let (ram_used_gb, ram_total_gb) = read_ram_gb();
         let power_status = read_power_status();
 
@@ -541,20 +659,26 @@ impl TelemetrySampler {
                 self.wmi = Some(HpWmiClient::probe());
             }
         }
-        let (cpu_temp_c, fan_cpu_rpm, fan_gpu_rpm) = if let Some(wmi) = self.wmi.as_ref() {
+        let (wmi_cpu_temp_c, fan_cpu_rpm, fan_gpu_rpm) = if let Some(wmi) = self.wmi.as_ref() {
             let should_refresh = self
                 .last_wmi_sample
                 .map(|t| t.elapsed() >= Duration::from_secs(WMI_TEMP_CACHE_SECS))
                 .unwrap_or(true);
             if should_refresh {
                 let (fc, fg) = wmi.read_fan_rpms();
-                self.cached_wmi = (wmi.read_cpu_temp_wmi(), fc, fg);
+                let wt = if pdh_cpu_temp.is_some() {
+                    pdh_cpu_temp
+                } else {
+                    wmi.read_cpu_temp_wmi()
+                };
+                self.cached_wmi = (wt, fc, fg);
                 self.last_wmi_sample = Some(Instant::now());
             }
             self.cached_wmi
         } else {
             (None, None, None)
         };
+        let cpu_temp_c = pdh_cpu_temp.or(wmi_cpu_temp_c);
 
         let gpu_state = self.sample_gpu_safe();
 

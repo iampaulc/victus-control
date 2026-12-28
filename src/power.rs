@@ -8,8 +8,11 @@ use crate::i18n::{strings, Lang};
 use crate::ryzen::apply_apu_limits;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
-use windows::core::GUID;
-use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+use windows::core::{w, GUID, PCSTR};
+use windows::Win32::Foundation::{FreeLibrary, LocalFree, ERROR_SUCCESS, HLOCAL};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Power::{
     PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex, PowerSetActiveScheme,
     PowerWriteACValueIndex, PowerWriteDCValueIndex,
@@ -20,6 +23,15 @@ pub const GUID_SCHEME_HIGH_PERF: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a8
 pub const GUID_SUB_PROCESSOR: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
 pub const GUID_PROCTHROTTLEMAX: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
 pub const GUID_PERFBOOSTMODE: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470c7);
+
+// Official Windows 11 Power Mode overlay GUIDs (`Mode d'alimentation` slider).
+pub const GUID_OVERLAY_BEST_EFFICIENCY: GUID =
+    GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
+pub const GUID_OVERLAY_BALANCED: GUID = GUID::from_u128(0x00000000_0000_0000_0000_000000000000);
+pub const GUID_OVERLAY_BEST_PERF: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
+
+type FnPowerSetActiveOverlayScheme = unsafe extern "system" fn(*const GUID) -> u32;
+type FnPowerGetActualOverlayScheme = unsafe extern "system" fn(*mut GUID) -> u32;
 
 // Windows PERFBOOSTMODE indices (0..=6).
 const BOOST_DISABLED: u32 = 0;
@@ -65,11 +77,66 @@ impl PowerMode {
     }
 
     const fn target_params(self) -> (GUID, u32, u32) {
+        // Keep `GUID_SCHEME_BALANCED` active across all 3 modes so Windows 11's
+        // `Mode d'alimentation` overlay stays live and synchronized (High Perf hides it).
         match self {
             Self::Silence => (GUID_SCHEME_BALANCED, 99, BOOST_DISABLED),
             Self::Balanced => (GUID_SCHEME_BALANCED, 100, BOOST_EFFICIENT_ENABLED),
-            Self::PerfMax => (GUID_SCHEME_HIGH_PERF, 100, BOOST_AGGRESSIVE),
+            Self::PerfMax => (GUID_SCHEME_BALANCED, 100, BOOST_AGGRESSIVE),
         }
+    }
+
+    pub const fn overlay_guid(self) -> GUID {
+        match self {
+            Self::Silence => GUID_OVERLAY_BEST_EFFICIENCY,
+            Self::Balanced => GUID_OVERLAY_BALANCED,
+            Self::PerfMax => GUID_OVERLAY_BEST_PERF,
+        }
+    }
+}
+
+pub const fn overlay_guid_for_mode(mode: PowerMode) -> GUID {
+    mode.overlay_guid()
+}
+
+/// Sets the Windows 11 Power Mode overlay (`Mode d'alimentation`) dynamically via `powrprof.dll`.
+/// Works non-elevated on Windows 11 and returns `false` gracefully on unsupported builds.
+pub fn set_active_overlay_scheme(guid: &GUID) -> bool {
+    unsafe {
+        let Ok(module) = LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
+            return false;
+        };
+        let ok = if let Some(ptr) = GetProcAddress(
+            module,
+            PCSTR(c"PowerSetActiveOverlayScheme".as_ptr().cast()),
+        ) {
+            let func: FnPowerSetActiveOverlayScheme = std::mem::transmute(ptr);
+            func(guid) == ERROR_SUCCESS.0
+        } else {
+            false
+        };
+        let _ = FreeLibrary(module);
+        ok
+    }
+}
+
+/// Reads the currently active Windows 11 Power Mode overlay GUID via `powrprof.dll`.
+pub fn get_actual_overlay_scheme() -> Option<GUID> {
+    unsafe {
+        let module = LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let out = if let Some(ptr) = GetProcAddress(
+            module,
+            PCSTR(c"PowerGetActualOverlayScheme".as_ptr().cast()),
+        ) {
+            let func: FnPowerGetActualOverlayScheme = std::mem::transmute(ptr);
+            let mut guid = GUID::zeroed();
+            (func(&mut guid) == ERROR_SUCCESS.0).then_some(guid)
+        } else {
+            None
+        };
+        let _ = FreeLibrary(module);
+        out
     }
 }
 
@@ -102,6 +169,7 @@ pub const fn mode_hint(mode: PowerMode, lang: Lang) -> &'static str {
 #[derive(Debug, Clone, Serialize)]
 pub struct PowerState {
     pub active_scheme_guid: String,
+    pub active_overlay_guid: Option<String>,
     pub detected_mode: PowerMode,
     pub ac_max_cpu_pct: u32,
     pub dc_max_cpu_pct: u32,
@@ -201,8 +269,10 @@ pub fn read_power_state() -> Result<PowerState, String> {
         Err(_) => (None, None),
     };
     let detected_mode = classify_mode(&scheme, ac_max_cpu_pct, ac_boost_mode);
+    let active_overlay_guid = get_actual_overlay_scheme().map(|g| format_guid(&g));
     Ok(PowerState {
         active_scheme_guid: format_guid(&scheme),
+        active_overlay_guid,
         detected_mode,
         ac_max_cpu_pct,
         dc_max_cpu_pct,
@@ -272,6 +342,9 @@ pub fn apply_mode_core(mode: PowerMode) -> Result<String, String> {
         }
     }
 
+    // Sync Windows 11's `Mode d'alimentation` overlay immediately (best effort, non-elevated).
+    let overlay_ok = set_active_overlay_scheme(&mode.overlay_guid());
+
     let mut cfg = AppConfig::load();
     cfg.last_mode = mode;
     let _ = cfg.save();
@@ -290,7 +363,11 @@ pub fn apply_mode_core(mode: PowerMode) -> Result<String, String> {
                     _ => "boost auto",
                 }
             };
-            format!("{label} · CPU max {max_cpu_pct} % · {boost_txt}")
+            if overlay_ok {
+                format!("{label} · CPU max {max_cpu_pct} % · {boost_txt}")
+            } else {
+                format!("{label} · CPU max {max_cpu_pct} % · {boost_txt} (overlay N/D)")
+            }
         }
         Lang::En => {
             let boost_txt = if !boost_applied {
@@ -392,5 +469,21 @@ mod tests {
         assert_eq!(thermal_policy_for_mode(PowerMode::Silence), ThermalPolicy::Cool);
         assert_eq!(thermal_policy_for_mode(PowerMode::Balanced), ThermalPolicy::Auto);
         assert_eq!(thermal_policy_for_mode(PowerMode::PerfMax), ThermalPolicy::Perf);
+    }
+
+    #[test]
+    fn overlay_guids_match_windows_11_spec() {
+        assert_eq!(
+            format_guid(&overlay_guid_for_mode(PowerMode::Silence)),
+            "961cc777-2547-4f9d-8174-7d86181b8a7a"
+        );
+        assert_eq!(
+            format_guid(&overlay_guid_for_mode(PowerMode::Balanced)),
+            "00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            format_guid(&overlay_guid_for_mode(PowerMode::PerfMax)),
+            "ded574b5-45a0-4f42-8737-46345c09c238"
+        );
     }
 }
